@@ -80,7 +80,19 @@ def _get_write_calendar(client: caldav.DAVClient, user_id: int):
 
 
 def _extract_event_data(event, calendar_name: str | None = None) -> dict:
-    vevent = event.vobject_instance.vevent
+    vobj = getattr(event, 'vobject_instance', None)
+    vevent = getattr(vobj, 'vevent', None) if vobj is not None else None
+    if vevent is None:
+        return {
+            'uid': None,
+            'summary': '(no title)',
+            'start': None,
+            'end': None,
+            'location': None,
+            'description': None,
+            'all_day': False,
+            'calendar_name': calendar_name,
+        }
     start = vevent.dtstart.value if hasattr(vevent, 'dtstart') else None
     end = vevent.dtend.value if hasattr(vevent, 'dtend') else None
     all_day = start is not None and not isinstance(start, datetime)
@@ -240,8 +252,20 @@ def _add_event_sync(user_id: int, title: str, start: datetime, end: datetime,
             kwargs['location'] = location
         if description:
             kwargs['description'] = description
-        event = cal.save_event(**kwargs)
-        return _extract_event_data(event, calendar_name=cal.name), None
+        cal.save_event(**kwargs)
+        # Some caldav versions return a lazy Event whose vobject_instance is
+        # None until .load() is called. Skip that round-trip and just echo
+        # back what we sent — the write already succeeded by this point.
+        return {
+            'uid': None,
+            'summary': title,
+            'start': start,
+            'end': end,
+            'location': location,
+            'description': description,
+            'all_day': False,
+            'calendar_name': cal.name,
+        }, None
     except Exception as e:
         cal_name = cal.name if cal is not None else '?'
         is_auth_err = (CalDAVAuthorizationError is not None and isinstance(e, CalDAVAuthorizationError)) \
