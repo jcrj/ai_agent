@@ -2,6 +2,7 @@ import re
 import time
 import logging
 import httpx
+from functools import wraps
 from datetime import datetime, timezone, timedelta
 
 from agno.agent import Agent
@@ -228,6 +229,20 @@ interpret_step = Step(name='Interpret', agent=interpret_agent)
 # ─── Action Executors (no second LLM call) ───────────────────────────────────
 
 
+def _timed(label: str):
+    """Log the wall-clock time spent inside a step executor."""
+    def deco(fn):
+        @wraps(fn)
+        async def wrapper(*args, **kwargs):
+            t0 = time.monotonic()
+            try:
+                return await fn(*args, **kwargs)
+            finally:
+                logger.info(f"STEP_TIMING {label}={time.monotonic() - t0:.2f}s")
+        return wrapper
+    return deco
+
+
 def _extract_user_request(workflow_input) -> str:
     """Pull the raw 'USER REQUEST:' text back out of the enriched prompt."""
     if isinstance(workflow_input, str) and 'USER REQUEST:' in workflow_input:
@@ -263,6 +278,7 @@ def _normalize_interpret(interpret: InitialOutput, now: datetime, user_request: 
     return interpret
 
 
+@_timed("add_expense")
 async def add_expense_executor(step_input: StepInput) -> StepOutput:
     now = _current_sgt()
     interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), now, _extract_user_request(step_input.input))
@@ -308,6 +324,7 @@ async def add_expense_executor(step_input: StepInput) -> StepOutput:
     return StepOutput(content='\n'.join(lines))
 
 
+@_timed("modify_expense")
 async def modify_expense_executor(step_input: StepInput) -> StepOutput:
     now = _current_sgt()
     interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), now, _extract_user_request(step_input.input))
@@ -368,6 +385,7 @@ async def modify_expense_executor(step_input: StepInput) -> StepOutput:
     return StepOutput(content='\n'.join(lines))
 
 
+@_timed("delete_expense")
 async def delete_executor(step_input: StepInput) -> StepOutput:
     interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), _current_sgt(), _extract_user_request(step_input.input))
     schema = DeleteExpenseSchema(
@@ -380,6 +398,7 @@ async def delete_executor(step_input: StepInput) -> StepOutput:
     return StepOutput(content=f"🗑️ Deleted: UID {interpret.uid}")
 
 
+@_timed("summary")
 async def summary_executor(step_input: StepInput) -> StepOutput:
     now = _current_sgt()
     interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), now, _extract_user_request(step_input.input))
@@ -430,6 +449,7 @@ async def summary_executor(step_input: StepInput) -> StepOutput:
     return StepOutput(content='\n'.join(lines))
 
 
+@_timed("list_expenses")
 async def list_executor(step_input: StepInput) -> StepOutput:
     interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), _current_sgt(), _extract_user_request(step_input.input))
     schema = GetRecentExpensesSchema(
@@ -454,6 +474,7 @@ async def list_executor(step_input: StepInput) -> StepOutput:
     return StepOutput(content='\n'.join(lines))
 
 
+@_timed("chat")
 async def chat_executor(step_input: StepInput) -> StepOutput:
     # Pass the original enriched prompt directly — no second LLM call wasted re-reading it
     response = await chat_agent.arun(step_input.input)
@@ -463,6 +484,7 @@ async def chat_executor(step_input: StepInput) -> StepOutput:
 # ─── Calendar Executors ──────────────────────────────────────────────────────
 
 
+@_timed("list_events")
 async def list_events_executor(step_input: StepInput) -> StepOutput:
     interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), _current_sgt(), _extract_user_request(step_input.input))
     days = interpret.list_days_ahead or 7
@@ -474,6 +496,7 @@ async def list_events_executor(step_input: StepInput) -> StepOutput:
     return StepOutput(content=result)
 
 
+@_timed("add_event")
 async def add_event_executor(step_input: StepInput) -> StepOutput:
     interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), _current_sgt(), _extract_user_request(step_input.input))
     if not interpret.event_title or not interpret.event_start_iso:
@@ -489,6 +512,7 @@ async def add_event_executor(step_input: StepInput) -> StepOutput:
     return StepOutput(content=result)
 
 
+@_timed("modify_event")
 async def modify_event_executor(step_input: StepInput) -> StepOutput:
     interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), _current_sgt(), _extract_user_request(step_input.input))
     result = await cal_modify_event(
@@ -504,6 +528,7 @@ async def modify_event_executor(step_input: StepInput) -> StepOutput:
     return StepOutput(content=result)
 
 
+@_timed("delete_event")
 async def delete_event_executor(step_input: StepInput) -> StepOutput:
     interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), _current_sgt(), _extract_user_request(step_input.input))
     result = await cal_delete_event(

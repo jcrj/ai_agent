@@ -6,6 +6,7 @@ if not hasattr(_u3_fields, "format_header_param"):
 
 import logging
 import os
+import time
 from datetime import datetime, timezone, timedelta
 
 from fastapi import FastAPI
@@ -29,12 +30,16 @@ from agno.workflow.workflow import Workflow
 
 
 class EnrichedWorkflow(Workflow):
-    def arun(self, input=None, *, user_id=None, **kwargs):
+    async def arun(self, input=None, *, user_id=None, **kwargs):
+        t0 = time.monotonic()
         will_enrich = bool(input and isinstance(input, str) and settings)
-        logger.info(f"EnrichedWorkflow.arun input_type={type(input).__name__} user_id={user_id} will_enrich={will_enrich}")
+        logger.info(f"WF_START input_type={type(input).__name__} user_id={user_id} will_enrich={will_enrich}")
         if will_enrich:
             input = self._enrich(input, user_id)
-        return super().arun(input, user_id=user_id, **kwargs)
+        try:
+            return await super().arun(input, user_id=user_id, **kwargs)
+        finally:
+            logger.info(f"WF_END elapsed={time.monotonic() - t0:.2f}s")
 
     @staticmethod
     def _enrich(text: str, user_id_str: str | None) -> str:
