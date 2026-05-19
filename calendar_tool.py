@@ -5,8 +5,10 @@ from difflib import SequenceMatcher
 
 try:
     import caldav
+    from caldav.lib.error import AuthorizationError as CalDAVAuthorizationError
 except Exception:
     caldav = None
+    CalDAVAuthorizationError = None
 
 from config import settings
 
@@ -40,25 +42,40 @@ def _get_all_calendars(client: caldav.DAVClient) -> list:
     return calendars
 
 
+def _normalize_for_match(s: str | None) -> str:
+    # iCloud autocorrects straight quotes to curly ones when calendar names are
+    # typed in the iOS/macOS UI, so the env var "Jovan's" won't substring-match
+    # "Jovan’s". Normalize both sides before comparing.
+    if not s:
+        return ''
+    return (s.lower().strip()
+            .replace('’', "'").replace('‘', "'")
+            .replace('“', '"').replace('”', '"'))
+
+
 def _find_calendar_by_name(calendars: list, name: str):
-    name_lower = name.lower()
+    target = _normalize_for_match(name)
     for cal in calendars:
-        if cal.name and cal.name.lower() == name_lower:
+        if cal.name and _normalize_for_match(cal.name) == target:
             return cal
     for cal in calendars:
-        if cal.name and name_lower in cal.name.lower():
+        if cal.name and target in _normalize_for_match(cal.name):
             return cal
     return None
 
 
 def _get_write_calendar(client: caldav.DAVClient, user_id: int):
     calendars = _get_all_calendars(client)
+    available = [c.name for c in calendars]
     cal_name = settings.get_calendar_name(user_id) if settings else None
     if cal_name:
         found = _find_calendar_by_name(calendars, cal_name)
         if found:
+            logger.info(f"Selected calendar '{found.name}' for user {user_id} (matched config '{cal_name}')")
             return found
-        logger.warning(f"Calendar '{cal_name}' not found, falling back to first calendar")
+        logger.warning(f"Calendar '{cal_name}' not found among {available}; falling back to '{calendars[0].name}'")
+    else:
+        logger.info(f"No calendar configured for user {user_id}; using first calendar '{calendars[0].name}' (available: {available})")
     return calendars[0]
 
 
@@ -215,6 +232,7 @@ def _add_event_sync(user_id: int, title: str, start: datetime, end: datetime,
     client = _get_client(user_id)
     if not client:
         return None, "Calendar not configured for this user."
+    cal = None
     try:
         cal = _get_write_calendar(client, user_id)
         kwargs = {'dtstart': start, 'dtend': end, 'summary': title}
@@ -225,7 +243,14 @@ def _add_event_sync(user_id: int, title: str, start: datetime, end: datetime,
         event = cal.save_event(**kwargs)
         return _extract_event_data(event, calendar_name=cal.name), None
     except Exception as e:
-        logger.error(f"CalDAV add failed: {e}", exc_info=True)
+        cal_name = cal.name if cal is not None else '?'
+        is_auth_err = (CalDAVAuthorizationError is not None and isinstance(e, CalDAVAuthorizationError)) \
+            or 'Forbidden' in str(e)
+        if is_auth_err:
+            logger.error(f"CalDAV write rejected on calendar '{cal_name}' (likely read-only): {e}", exc_info=True)
+            return None, (f"iCloud refused write to '{cal_name}' (likely read-only). "
+                          f"Check PARTNER_n_CALENDAR_NAME points to a writable calendar you own.")
+        logger.error(f"CalDAV add failed on calendar '{cal_name}': {e}", exc_info=True)
         return None, f"Failed to add event: {e}"
 
 
