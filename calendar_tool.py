@@ -79,6 +79,17 @@ def _get_write_calendar(client: caldav.DAVClient, user_id: int):
     return calendars[0]
 
 
+def _ensure_loaded(event) -> None:
+    """caldav's expand=True search returns Event objects whose data isn't
+    populated yet. Force-load them so _extract_event_data has something to
+    parse."""
+    if getattr(event, 'vobject_instance', None) is None:
+        try:
+            event.load()
+        except Exception as load_err:
+            logger.debug(f"event.load() failed: {load_err}")
+
+
 def _extract_event_data(event, calendar_name: str | None = None) -> dict:
     vobj = getattr(event, 'vobject_instance', None)
     vevent = getattr(vobj, 'vevent', None) if vobj is not None else None
@@ -156,6 +167,7 @@ def _list_events_sync(user_id: int, days_ahead: int) -> tuple[list[dict], str | 
             try:
                 events = cal.search(start=now, end=end, event=True, expand=True)
                 for e in events:
+                    _ensure_loaded(e)
                     all_events.append(_extract_event_data(e, calendar_name=cal.name))
             except Exception as cal_err:
                 logger.warning(f"Failed to read calendar '{cal.name}': {cal_err}")
@@ -184,6 +196,7 @@ def _find_event_across_calendars(client: caldav.DAVClient, match_text: str,
         try:
             events = cal.search(start=start, end=end, event=True, expand=True)
             for event in events:
+                _ensure_loaded(event)
                 data = _extract_event_data(event, calendar_name=cal.name)
                 summary = (data.get('summary') or '').lower()
                 ratio = SequenceMatcher(None, match_lower, summary).ratio()
