@@ -5,7 +5,7 @@ from difflib import SequenceMatcher
 
 try:
     import caldav
-except ImportError:
+except Exception:
     caldav = None
 
 from config import settings
