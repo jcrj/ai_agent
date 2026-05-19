@@ -10,8 +10,9 @@ class InitialOutput(BaseModel):
     action: str = Field(
         description=f"Extract the action the user would like to do. Must be one of: {ACTIONS}"
     )
-    date: datetime = Field(
-        description="The date of the expense or request. If the user specifies a relative time (e.g. '2 days ago', 'yesterday'), calculate it relative to the 'Current Time (SGT)' provided in SYSTEM INFO. If no time is specified, default to today. Return in ISO 8601 format."
+    date: Optional[datetime] = Field(
+        default=None,
+        description="The date of the expense or request. If the user specifies a relative time (e.g. '2 days ago', 'yesterday'), calculate it relative to the 'Current Time (SGT)' provided in SYSTEM INFO. If no time is specified, default to today. Return in ISO 8601 format. Leave null only if you genuinely cannot determine a date."
     )
     date_reference: Optional[str] = Field(
         default=None,
@@ -23,11 +24,13 @@ class InitialOutput(BaseModel):
     user_name: str = Field(
         description="The name of the user sending the message. Extract from the SYSTEM INFO block."
     )
-    target_telegram_id: int = Field(
-        description="The Telegram ID of the person the action is FOR. Same as telegram_id UNLESS the user explicitly requests an action for their partner (e.g. 'add for Wen Ning'), in which case use the partner's ID from SYSTEM INFO."
+    target_telegram_id: Optional[int] = Field(
+        default=None,
+        description="The Telegram ID of the person the action is FOR. Same as telegram_id UNLESS the user explicitly requests an action for their partner (e.g. 'add for Wen Ning'), in which case use the partner's ID from SYSTEM INFO. Leave null to default to the requester."
     )
-    target_user_name: str = Field(
-        description="The name of the person the action is FOR. Same as user_name UNLESS the user requests an action for their partner, in which case use the partner's name from SYSTEM INFO."
+    target_user_name: Optional[str] = Field(
+        default=None,
+        description="The name of the person the action is FOR. Same as user_name UNLESS the user requests an action for their partner, in which case use the partner's name from SYSTEM INFO. Leave null to default to the requester."
     )
     uid: Optional[int] = Field(
         default=None,
@@ -55,7 +58,7 @@ class InitialOutput(BaseModel):
         default=None,
         description="The amount the user spent. Required for Add Expense."
     )
-    currency: str = Field(
+    currency: Optional[str] = Field(
         default="SGD",
         description="Currency code of the expense. Only extract if explicitly stated (e.g. USD, JPY, ¥, €). Default: SGD."
     )

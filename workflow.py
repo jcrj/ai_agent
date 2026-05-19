@@ -228,10 +228,23 @@ interpret_step = Step(name='Interpret', agent=interpret_agent)
 # ─── Action Executors (no second LLM call) ───────────────────────────────────
 
 
-async def add_expense_executor(step_input: StepInput) -> StepOutput:
-    interpret: InitialOutput = step_input.get_step_content('Interpret')
+def _normalize_interpret(interpret: InitialOutput, now: datetime) -> InitialOutput:
+    """Fill in fields that DeepSeek sometimes returns as null with safe defaults."""
+    if not interpret.target_telegram_id:
+        interpret.target_telegram_id = interpret.telegram_id
+    if not interpret.target_user_name:
+        interpret.target_user_name = interpret.user_name
+    if not interpret.currency:
+        interpret.currency = 'SGD'
+    if not interpret.date:
+        interpret.date = now
+    return interpret
 
+
+async def add_expense_executor(step_input: StepInput) -> StepOutput:
     now = _current_sgt()
+    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), now)
+
     interpret.date = _validate_and_fix_date(interpret.date, interpret.date_reference, now)
 
     # FX conversion (Python, not LLM)
@@ -274,9 +287,9 @@ async def add_expense_executor(step_input: StepInput) -> StepOutput:
 
 
 async def modify_expense_executor(step_input: StepInput) -> StepOutput:
-    interpret: InitialOutput = step_input.get_step_content('Interpret')
-
     now = _current_sgt()
+    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), now)
+
     interpret.date = _validate_and_fix_date(interpret.date, interpret.date_reference, now)
 
     # FX conversion (Python, not LLM)
@@ -334,7 +347,7 @@ async def modify_expense_executor(step_input: StepInput) -> StepOutput:
 
 
 async def delete_executor(step_input: StepInput) -> StepOutput:
-    interpret: InitialOutput = step_input.get_step_content('Interpret')
+    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), _current_sgt())
     schema = DeleteExpenseSchema(
         telegram_id=interpret.target_telegram_id,
         uid=interpret.uid,
@@ -346,8 +359,8 @@ async def delete_executor(step_input: StepInput) -> StepOutput:
 
 
 async def summary_executor(step_input: StepInput) -> StepOutput:
-    interpret: InitialOutput = step_input.get_step_content('Interpret')
     now = _current_sgt()
+    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), now)
     today = _format_date(now)
     month_start = _format_date(now.replace(day=1))
 
@@ -396,7 +409,7 @@ async def summary_executor(step_input: StepInput) -> StepOutput:
 
 
 async def list_executor(step_input: StepInput) -> StepOutput:
-    interpret: InitialOutput = step_input.get_step_content('Interpret')
+    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), _current_sgt())
     schema = GetRecentExpensesSchema(
         telegram_id=interpret.target_telegram_id,
         limit=interpret.list_limit or 10,
@@ -429,7 +442,7 @@ async def chat_executor(step_input: StepInput) -> StepOutput:
 
 
 async def list_events_executor(step_input: StepInput) -> StepOutput:
-    interpret: InitialOutput = step_input.get_step_content('Interpret')
+    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), _current_sgt())
     days = interpret.list_days_ahead or 7
     result = await cal_list_events(
         user_id=interpret.target_telegram_id,
@@ -440,7 +453,7 @@ async def list_events_executor(step_input: StepInput) -> StepOutput:
 
 
 async def add_event_executor(step_input: StepInput) -> StepOutput:
-    interpret: InitialOutput = step_input.get_step_content('Interpret')
+    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), _current_sgt())
     if not interpret.event_title or not interpret.event_start_iso:
         return StepOutput(content="❌ Need both an event title and start time to add an event.")
     result = await cal_add_event(
@@ -455,7 +468,7 @@ async def add_event_executor(step_input: StepInput) -> StepOutput:
 
 
 async def modify_event_executor(step_input: StepInput) -> StepOutput:
-    interpret: InitialOutput = step_input.get_step_content('Interpret')
+    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), _current_sgt())
     result = await cal_modify_event(
         user_id=interpret.target_telegram_id,
         match_reference=interpret.event_match_reference,
@@ -470,7 +483,7 @@ async def modify_event_executor(step_input: StepInput) -> StepOutput:
 
 
 async def delete_event_executor(step_input: StepInput) -> StepOutput:
-    interpret: InitialOutput = step_input.get_step_content('Interpret')
+    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), _current_sgt())
     result = await cal_delete_event(
         user_id=interpret.target_telegram_id,
         match_reference=interpret.event_match_reference,
@@ -496,7 +509,12 @@ chat_step = Step(name='General Chat', executor=chat_executor)
 
 
 def route_actions(step_input: StepInput) -> str:
-    return step_input.get_step_content('Interpret').action
+    content = step_input.get_step_content('Interpret')
+    if not hasattr(content, 'action'):
+        # Structured parse failed; agno returned the raw LLM string. Fall back to chat.
+        logger.warning(f"Interpret step returned non-structured content ({type(content).__name__}); routing to General Chat")
+        return 'General Chat'
+    return content.action
 
 
 router = Router(
