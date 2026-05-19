@@ -26,11 +26,11 @@ class InitialOutput(BaseModel):
     )
     target_telegram_id: Optional[int] = Field(
         default=None,
-        description="The Telegram ID of the person the action is FOR. Same as telegram_id UNLESS the user explicitly requests an action for their partner (e.g. 'add for Wen Ning'), in which case use the partner's ID from SYSTEM INFO. Leave null to default to the requester."
+        description="The Telegram ID of the person the action is FOR. LEAVE NULL by default — null means 'for the requester'. ONLY set this to a partner's Telegram ID from SYSTEM INFO if the requester EXPLICITLY names that partner in the message (e.g. 'add this for Ning Ning'). If the partner is not explicitly named in the message, this MUST be null."
     )
     target_user_name: Optional[str] = Field(
         default=None,
-        description="The name of the person the action is FOR. Same as user_name UNLESS the user requests an action for their partner, in which case use the partner's name from SYSTEM INFO. Leave null to default to the requester."
+        description="The name of the person the action is FOR. LEAVE NULL by default — null means 'for the requester'. ONLY set this to a partner's name if the requester EXPLICITLY names that partner in the message. If the partner is not explicitly named in the message, this MUST be null."
     )
     uid: Optional[int] = Field(
         default=None,

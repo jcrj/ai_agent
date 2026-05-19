@@ -228,8 +228,30 @@ interpret_step = Step(name='Interpret', agent=interpret_agent)
 # ─── Action Executors (no second LLM call) ───────────────────────────────────
 
 
-def _normalize_interpret(interpret: InitialOutput, now: datetime) -> InitialOutput:
-    """Fill in fields that DeepSeek sometimes returns as null with safe defaults."""
+def _extract_user_request(workflow_input) -> str:
+    """Pull the raw 'USER REQUEST:' text back out of the enriched prompt."""
+    if isinstance(workflow_input, str) and 'USER REQUEST:' in workflow_input:
+        return workflow_input.split('USER REQUEST:', 1)[1].strip()
+    return workflow_input if isinstance(workflow_input, str) else ''
+
+
+def _normalize_interpret(interpret: InitialOutput, now: datetime, user_request: str = '') -> InitialOutput:
+    """Fill in fields that DeepSeek sometimes returns as null, and override
+    target_* back to the requester if the LLM picked a partner whose name
+    isn't actually in the user's message (defensive against DeepSeek
+    hallucinating the partner as the subject)."""
+    if (interpret.target_telegram_id
+            and interpret.target_telegram_id != interpret.telegram_id
+            and interpret.target_user_name
+            and user_request
+            and interpret.target_user_name.lower() not in user_request.lower()):
+        logger.warning(
+            f"LLM set target to '{interpret.target_user_name}' but that name is not in the user message; "
+            f"overriding to requester '{interpret.user_name}'"
+        )
+        interpret.target_telegram_id = interpret.telegram_id
+        interpret.target_user_name = interpret.user_name
+
     if not interpret.target_telegram_id:
         interpret.target_telegram_id = interpret.telegram_id
     if not interpret.target_user_name:
@@ -243,7 +265,7 @@ def _normalize_interpret(interpret: InitialOutput, now: datetime) -> InitialOutp
 
 async def add_expense_executor(step_input: StepInput) -> StepOutput:
     now = _current_sgt()
-    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), now)
+    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), now, _extract_user_request(step_input.input))
 
     interpret.date = _validate_and_fix_date(interpret.date, interpret.date_reference, now)
 
@@ -288,7 +310,7 @@ async def add_expense_executor(step_input: StepInput) -> StepOutput:
 
 async def modify_expense_executor(step_input: StepInput) -> StepOutput:
     now = _current_sgt()
-    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), now)
+    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), now, _extract_user_request(step_input.input))
 
     interpret.date = _validate_and_fix_date(interpret.date, interpret.date_reference, now)
 
@@ -347,7 +369,7 @@ async def modify_expense_executor(step_input: StepInput) -> StepOutput:
 
 
 async def delete_executor(step_input: StepInput) -> StepOutput:
-    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), _current_sgt())
+    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), _current_sgt(), _extract_user_request(step_input.input))
     schema = DeleteExpenseSchema(
         telegram_id=interpret.target_telegram_id,
         uid=interpret.uid,
@@ -360,7 +382,7 @@ async def delete_executor(step_input: StepInput) -> StepOutput:
 
 async def summary_executor(step_input: StepInput) -> StepOutput:
     now = _current_sgt()
-    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), now)
+    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), now, _extract_user_request(step_input.input))
     today = _format_date(now)
     month_start = _format_date(now.replace(day=1))
 
@@ -409,7 +431,7 @@ async def summary_executor(step_input: StepInput) -> StepOutput:
 
 
 async def list_executor(step_input: StepInput) -> StepOutput:
-    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), _current_sgt())
+    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), _current_sgt(), _extract_user_request(step_input.input))
     schema = GetRecentExpensesSchema(
         telegram_id=interpret.target_telegram_id,
         limit=interpret.list_limit or 10,
@@ -442,7 +464,7 @@ async def chat_executor(step_input: StepInput) -> StepOutput:
 
 
 async def list_events_executor(step_input: StepInput) -> StepOutput:
-    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), _current_sgt())
+    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), _current_sgt(), _extract_user_request(step_input.input))
     days = interpret.list_days_ahead or 7
     result = await cal_list_events(
         user_id=interpret.target_telegram_id,
@@ -453,7 +475,7 @@ async def list_events_executor(step_input: StepInput) -> StepOutput:
 
 
 async def add_event_executor(step_input: StepInput) -> StepOutput:
-    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), _current_sgt())
+    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), _current_sgt(), _extract_user_request(step_input.input))
     if not interpret.event_title or not interpret.event_start_iso:
         return StepOutput(content="❌ Need both an event title and start time to add an event.")
     result = await cal_add_event(
@@ -468,7 +490,7 @@ async def add_event_executor(step_input: StepInput) -> StepOutput:
 
 
 async def modify_event_executor(step_input: StepInput) -> StepOutput:
-    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), _current_sgt())
+    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), _current_sgt(), _extract_user_request(step_input.input))
     result = await cal_modify_event(
         user_id=interpret.target_telegram_id,
         match_reference=interpret.event_match_reference,
@@ -483,7 +505,7 @@ async def modify_event_executor(step_input: StepInput) -> StepOutput:
 
 
 async def delete_event_executor(step_input: StepInput) -> StepOutput:
-    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), _current_sgt())
+    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), _current_sgt(), _extract_user_request(step_input.input))
     result = await cal_delete_event(
         user_id=interpret.target_telegram_id,
         match_reference=interpret.event_match_reference,
