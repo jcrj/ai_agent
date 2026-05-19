@@ -61,6 +61,8 @@ if model:
         steps=[interpret_step, router],
     )
 
+logger.info(f"STARTUP: settings={'OK' if settings else 'MISSING'}, model={'OK' if model else 'MISSING'}, workflow={'OK' if enriched_workflow else 'MISSING'}, telegram_token={'OK' if settings and settings.telegram_token else 'MISSING'}")
+
 # ─── Base FastAPI app (health check + auth middleware) ────────────────────────
 
 base_app = FastAPI()
@@ -97,12 +99,12 @@ if enriched_workflow and settings and settings.telegram_token:
         )
 
         app = agent_os.get_app()
-        logger.info("AgentOS initialized with Telegram interface.")
+        logger.info("STARTUP: AgentOS initialized with Telegram interface.")
     except Exception as e:
-        logger.error(f"Failed to initialize AgentOS: {e}", exc_info=True)
-        logger.warning("Falling back to base FastAPI app (no Telegram interface).")
+        logger.error(f"STARTUP: Failed to initialize AgentOS: {e}", exc_info=True)
+        logger.warning("STARTUP: Falling back to base FastAPI app (no Telegram interface).")
 else:
-    logger.warning("Workflow or Telegram token missing — running health-check-only mode.")
+    logger.warning(f"STARTUP: Health-check-only mode. enriched_workflow={enriched_workflow is not None}, settings={settings is not None}, telegram_token={bool(settings and settings.telegram_token)}")
 
 
 if __name__ == "__main__":

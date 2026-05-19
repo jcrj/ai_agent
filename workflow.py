@@ -47,6 +47,7 @@ if settings:
         model = Gemini(id=settings.model_id, api_key=settings.google_api_key)
     else:
         logger.error(f"No API key found for model_provider='{provider}'. Set DEEPSEEK_API_KEY or GOOGLE_API_KEY.")
+    logger.info(f"STARTUP: model_provider='{provider}', model={'OK' if model else 'MISSING'}")
 
 # ─── FX Cache ─────────────────────────────────────────────────────────────────
 
