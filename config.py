@@ -49,8 +49,8 @@ class Settings(BaseSettings):
     deepseek_api_key: str | None = None
     gcp_project_id: str | None = None
     port: int = 8080
-    model_provider: str = "deepseek"  # "deepseek" or "gemini"
-    model_id: str = "deepseek-v4-flash"
+    model_provider: str = "gemini"  # "deepseek" or "gemini"
+    model_id: str = "gemini-3.1-flash-lite"
     partner_1_icloud_user: str | None = None
     partner_1_icloud_pass: str | None = None
     partner_2_icloud_user: str | None = None
