@@ -1,3 +1,9 @@
+# telebot.apihelper reads urllib3.fields.format_header_param at import time;
+# urllib3>=2 removed it. Restore the alias before any agno import runs.
+import urllib3.fields as _u3_fields
+if not hasattr(_u3_fields, "format_header_param"):
+    _u3_fields.format_header_param = _u3_fields.format_header_param_rfc2231
+
 import logging
 import os
 from datetime import datetime, timezone, timedelta
