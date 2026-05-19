@@ -30,7 +30,9 @@ from agno.workflow.workflow import Workflow
 
 class EnrichedWorkflow(Workflow):
     def arun(self, input=None, *, user_id=None, **kwargs):
-        if input and isinstance(input, str) and settings:
+        will_enrich = bool(input and isinstance(input, str) and settings)
+        logger.info(f"EnrichedWorkflow.arun input_type={type(input).__name__} user_id={user_id} will_enrich={will_enrich}")
+        if will_enrich:
             input = self._enrich(input, user_id)
         return super().arun(input, user_id=user_id, **kwargs)
 
