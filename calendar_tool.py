@@ -53,17 +53,16 @@ def _get_client(user_id: int):
     username, password = creds
     client = caldav.DAVClient(url=ICLOUD_CALDAV_URL, username=username, password=password, timeout=15)
 
-    # caldav 3.x uses niquests for HTTP, which negotiates HTTP/3 by default.
-    # iCloud advertises h3 via Alt-Svc but the negotiation triggers
-    # MustDowngradeError retries that cost ~2.5 minutes on the principal
-    # discovery call. Replace the session with one that skips HTTP/3
-    # entirely. (See logs: "MustDowngradeError... either disable
-    # HttpVersion.h3 or reach out to the server admin.")
+    # caldav 3.x uses niquests for HTTP, which negotiates HTTP/2 and HTTP/3 by
+    # default. iCloud's CalDAV server gets sluggish on multiplexed connections
+    # to its principal/calendars endpoint (HTTP/3 alone wasn't the only issue;
+    # disabling just h3 only got us from 143s to 100s on cold discovery).
+    # Force plain HTTP/1.1 — boring but stable for chatty PROPFIND sequences.
     if niquests is not None:
         try:
-            client.session = niquests.Session(disable_http3=True)
+            client.session = niquests.Session(disable_http2=True, disable_http3=True)
         except Exception as e:
-            logger.warning(f"Could not override niquests session to disable HTTP/3: {e}")
+            logger.warning(f"Could not override niquests session: {e}")
 
     _client_cache[user_id] = client
     return client
