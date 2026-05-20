@@ -7,6 +7,4 @@ pydantic>=2.7.0
 pydantic-settings>=2.2.0
 google-cloud-firestore>=2.15.0
 httpx
-caldav>=3.0
-icalendar>=5.0
 urllib3<2

@@ -19,12 +19,6 @@ from db import (
     tool_get_summary,
     tool_get_recent_expenses,
 )
-from calendar_tool import (
-    list_events as cal_list_events,
-    add_event as cal_add_event,
-    modify_event as cal_modify_event,
-    delete_event as cal_delete_event,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -473,130 +467,6 @@ async def list_recent_expenses(
         _log_timing("list_expenses", t0)
 
 
-@tool(stop_after_tool_call=True, show_result=True)
-async def list_events(
-    days_ahead: int = 7,
-    target_user_id: int | None = None,
-    run_context=None,
-) -> str:
-    """List upcoming calendar events from the requester's iCloud calendar.
-
-    Args:
-        days_ahead: How many days into the future to look. Defaults to 7.
-        target_user_id: Same rules as add_expense; leave null by default.
-    """
-    t0 = time.monotonic()
-    try:
-        user_id, user_name = _resolve_target(target_user_id, run_context)
-        return await cal_list_events(user_id=user_id, user_name=user_name, days_ahead=days_ahead)
-    finally:
-        _log_timing("list_events", t0)
-
-
-@tool(stop_after_tool_call=True, show_result=True)
-async def add_event(
-    title: str,
-    start_iso: str,
-    end_iso: str | None = None,
-    location: str | None = None,
-    description: str | None = None,
-    target_user_id: int | None = None,
-    run_context=None,
-) -> str:
-    """Create a calendar event in the requester's iCloud calendar.
-
-    Args:
-        title: Event title.
-        start_iso: Start datetime in ISO 8601 (YYYY-MM-DDTHH:MM:SS), SGT assumed.
-        end_iso: End datetime in ISO 8601. If omitted, defaults to one hour after start.
-        location: Optional event location.
-        description: Optional event description.
-        target_user_id: Same rules as add_expense; leave null by default.
-    """
-    t0 = time.monotonic()
-    try:
-        user_id, _ = _resolve_target(target_user_id, run_context)
-        return await cal_add_event(
-            user_id=user_id,
-            title=title,
-            start_iso=start_iso,
-            end_iso=end_iso,
-            location=location,
-            description=description,
-        )
-    finally:
-        _log_timing("add_event", t0)
-
-
-@tool(stop_after_tool_call=True, show_result=True)
-async def modify_event(
-    match_reference: str | None = None,
-    index: int | None = None,
-    new_title: str | None = None,
-    new_start_iso: str | None = None,
-    new_end_iso: str | None = None,
-    new_location: str | None = None,
-    new_description: str | None = None,
-    target_user_id: int | None = None,
-    run_context=None,
-) -> str:
-    """Update a calendar event. Identify it either by a descriptive reference (fuzzy match)
-    or by the 1-based index from the most recently listed events.
-
-    Args:
-        match_reference: Distinctive words from the event title (e.g. 'dentist appointment').
-        index: 1-based numeric index if the user explicitly says 'event 3' after listing.
-        new_title: New event title.
-        new_start_iso: New start datetime in ISO 8601 (SGT).
-        new_end_iso: New end datetime in ISO 8601 (SGT).
-        new_location: New location.
-        new_description: New description.
-        target_user_id: Same rules as add_expense; leave null by default.
-    """
-    t0 = time.monotonic()
-    try:
-        user_id, _ = _resolve_target(target_user_id, run_context)
-        return await cal_modify_event(
-            user_id=user_id,
-            match_reference=match_reference,
-            index=index,
-            new_title=new_title,
-            new_start_iso=new_start_iso,
-            new_end_iso=new_end_iso,
-            new_location=new_location,
-            new_description=new_description,
-        )
-    finally:
-        _log_timing("modify_event", t0)
-
-
-@tool(stop_after_tool_call=True, show_result=True)
-async def delete_event(
-    match_reference: str | None = None,
-    index: int | None = None,
-    target_user_id: int | None = None,
-    run_context=None,
-) -> str:
-    """Delete a calendar event. Identify it by a descriptive reference (fuzzy match)
-    or by the 1-based index from the most recently listed events.
-
-    Args:
-        match_reference: Distinctive words from the event title.
-        index: 1-based numeric index if the user explicitly says 'event 3' after listing.
-        target_user_id: Same rules as add_expense; leave null by default.
-    """
-    t0 = time.monotonic()
-    try:
-        user_id, _ = _resolve_target(target_user_id, run_context)
-        return await cal_delete_event(
-            user_id=user_id,
-            match_reference=match_reference,
-            index=index,
-        )
-    finally:
-        _log_timing("delete_event", t0)
-
-
 # ─── Tools registry ───────────────────────────────────────────────────────────
 # Exported so main.py can wire them into the EnrichedAgent without reaching
 # into agno's Agent internals.
@@ -607,8 +477,4 @@ TOOLS = [
     delete_expense,
     get_summary,
     list_recent_expenses,
-    list_events,
-    add_event,
-    modify_event,
-    delete_event,
 ]
