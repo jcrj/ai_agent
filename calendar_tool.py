@@ -10,6 +10,11 @@ except Exception:
     caldav = None
     CalDAVAuthorizationError = None
 
+try:
+    import niquests
+except Exception:
+    niquests = None
+
 from config import settings
 
 logger = logging.getLogger(__name__)
@@ -47,6 +52,19 @@ def _get_client(user_id: int):
         return None
     username, password = creds
     client = caldav.DAVClient(url=ICLOUD_CALDAV_URL, username=username, password=password, timeout=15)
+
+    # caldav 3.x uses niquests for HTTP, which negotiates HTTP/3 by default.
+    # iCloud advertises h3 via Alt-Svc but the negotiation triggers
+    # MustDowngradeError retries that cost ~2.5 minutes on the principal
+    # discovery call. Replace the session with one that skips HTTP/3
+    # entirely. (See logs: "MustDowngradeError... either disable
+    # HttpVersion.h3 or reach out to the server admin.")
+    if niquests is not None:
+        try:
+            client.session = niquests.Session(disable_http3=True)
+        except Exception as e:
+            logger.warning(f"Could not override niquests session to disable HTTP/3: {e}")
+
     _client_cache[user_id] = client
     return client
 
