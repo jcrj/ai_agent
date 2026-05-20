@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, date
 from difflib import SequenceMatcher
 
 try:
@@ -106,19 +106,29 @@ def _get_write_calendar(client: caldav.DAVClient, user_id: int):
 
 
 def _ensure_loaded(event) -> None:
-    """caldav's expand=True search returns Event objects whose data isn't
+    """caldav's expand=True search may return Event objects whose data isn't
     populated yet. Force-load them so _extract_event_data has something to
     parse."""
-    if getattr(event, 'vobject_instance', None) is None:
+    if getattr(event, 'icalendar_instance', None) is None:
         try:
             event.load()
         except Exception as load_err:
             logger.debug(f"event.load() failed: {load_err}")
 
 
+def _get_vevent(event):
+    """Return the first VEVENT subcomponent from a caldav Event's icalendar
+    parse, or None if data isn't loaded / no VEVENT present."""
+    cal = getattr(event, 'icalendar_instance', None)
+    if cal is None:
+        return None
+    for component in cal.walk('VEVENT'):
+        return component
+    return None
+
+
 def _extract_event_data(event, calendar_name: str | None = None) -> dict:
-    vobj = getattr(event, 'vobject_instance', None)
-    vevent = getattr(vobj, 'vevent', None) if vobj is not None else None
+    vevent = _get_vevent(event)
     if vevent is None:
         return {
             'uid': None,
@@ -130,17 +140,28 @@ def _extract_event_data(event, calendar_name: str | None = None) -> dict:
             'all_day': False,
             'calendar_name': calendar_name,
         }
-    start = vevent.dtstart.value if hasattr(vevent, 'dtstart') else None
-    end = vevent.dtend.value if hasattr(vevent, 'dtend') else None
-    all_day = start is not None and not isinstance(start, datetime)
+
+    def _str(key):
+        val = vevent.get(key)
+        return str(val) if val is not None else None
+
+    def _dt(key):
+        val = vevent.get(key)
+        return val.dt if val is not None and hasattr(val, 'dt') else None
+
+    start = _dt('dtstart')
+    end = _dt('dtend')
+    # In Python, datetime is a subclass of date — distinguish all-day (date)
+    # from timed (datetime) explicitly.
+    all_day = isinstance(start, date) and not isinstance(start, datetime)
 
     return {
-        'uid': vevent.uid.value if hasattr(vevent, 'uid') else None,
-        'summary': vevent.summary.value if hasattr(vevent, 'summary') else '(no title)',
+        'uid': _str('uid'),
+        'summary': _str('summary') or '(no title)',
         'start': start,
         'end': end,
-        'location': vevent.location.value if hasattr(vevent, 'location') else None,
-        'description': vevent.description.value if hasattr(vevent, 'description') else None,
+        'location': _str('location'),
+        'description': _str('description'),
         'all_day': all_day,
         'calendar_name': calendar_name,
     }
@@ -292,9 +313,9 @@ def _add_event_sync(user_id: int, title: str, start: datetime, end: datetime,
         if description:
             kwargs['description'] = description
         cal.save_event(**kwargs)
-        # Some caldav versions return a lazy Event whose vobject_instance is
-        # None until .load() is called. Skip that round-trip and just echo
-        # back what we sent — the write already succeeded by this point.
+        # Skip parsing the server's response — the write already succeeded
+        # by this point and the returned Event may be lazy (icalendar_instance
+        # not populated until .load() is called). Echo what we sent instead.
         return {
             'uid': None,
             'summary': title,
@@ -328,26 +349,29 @@ def _modify_event_sync(user_id: int, match_reference: str | None, index: int | N
         return None, None, error or "Event not found."
 
     try:
-        vevent = event.vobject_instance.vevent
-        if new_title:
-            vevent.summary.value = new_title
-        if new_start:
-            vevent.dtstart.value = new_start
-        if new_end:
-            if hasattr(vevent, 'dtend'):
-                vevent.dtend.value = new_end
-            else:
-                vevent.add('dtend').value = new_end
-        if new_location:
-            if hasattr(vevent, 'location'):
-                vevent.location.value = new_location
-            else:
-                vevent.add('location').value = new_location
-        if new_description:
-            if hasattr(vevent, 'description'):
-                vevent.description.value = new_description
-            else:
-                vevent.add('description').value = new_description
+        vevent = _get_vevent(event)
+        if vevent is None:
+            return None, None, "Could not parse the existing event."
+
+        # icalendar's pop+add pattern is the canonical way to replace a
+        # property — direct assignment of typed values (dtstart, dtend) is
+        # error-prone because the library wraps them in vDate/vDatetime
+        # automatically through .add().
+        if new_title is not None:
+            vevent.pop('summary', None)
+            vevent.add('summary', new_title)
+        if new_start is not None:
+            vevent.pop('dtstart', None)
+            vevent.add('dtstart', new_start)
+        if new_end is not None:
+            vevent.pop('dtend', None)
+            vevent.add('dtend', new_end)
+        if new_location is not None:
+            vevent.pop('location', None)
+            vevent.add('location', new_location)
+        if new_description is not None:
+            vevent.pop('description', None)
+            vevent.add('description', new_description)
 
         event.save()
         new_data = _extract_event_data(event)
