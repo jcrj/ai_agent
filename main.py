@@ -1,3 +1,10 @@
+import os
+
+# Suppress agno's outbound telemetry POSTs (one per workflow run) before any
+# agno import. Set both common spellings in case the library renames the var.
+os.environ.setdefault("AGNO_TELEMETRY", "false")
+os.environ.setdefault("AGNO_DISABLE_TELEMETRY", "true")
+
 # telebot.apihelper reads urllib3.fields.format_header_param at import time;
 # urllib3>=2 removed it. Restore the alias before any agno import runs.
 import urllib3.fields as _u3_fields
@@ -5,7 +12,6 @@ if not hasattr(_u3_fields, "format_header_param"):
     _u3_fields.format_header_param = _u3_fields.format_header_param_rfc2231
 
 import logging
-import os
 import time
 from datetime import datetime, timezone, timedelta
 

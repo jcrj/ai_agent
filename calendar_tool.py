@@ -21,17 +21,34 @@ _SGT = timezone(timedelta(hours=8))
 # Maps user_id -> list of (calendar_url, event_uid) in display order.
 _last_listed: dict[int, list[tuple[str, str]]] = {}
 
+# Process-level caches keyed by user_id. The DAVClient holds a requests.Session
+# so reusing it gives us TLS+connection pooling; reusing the resolved Calendar
+# skips two HTTP round-trips (principal lookup + calendar listing) per op.
+# Caches persist for the warm container lifetime only.
+_client_cache: dict[int, "caldav.DAVClient"] = {}
+_calendar_cache: dict[int, "caldav.Calendar"] = {}
+
+
+def _invalidate_user_cache(user_id: int) -> None:
+    _client_cache.pop(user_id, None)
+    _calendar_cache.pop(user_id, None)
+
 
 # ─── Sync CalDAV helpers (wrapped by asyncio.to_thread) ───────────────────────
 
 def _get_client(user_id: int):
     if caldav is None:
         return None
+    cached = _client_cache.get(user_id)
+    if cached is not None:
+        return cached
     creds = settings.get_icloud_credentials(user_id) if settings else None
     if not creds:
         return None
     username, password = creds
-    return caldav.DAVClient(url=ICLOUD_CALDAV_URL, username=username, password=password)
+    client = caldav.DAVClient(url=ICLOUD_CALDAV_URL, username=username, password=password, timeout=15)
+    _client_cache[user_id] = client
+    return client
 
 
 def _get_all_calendars(client: caldav.DAVClient) -> list:
@@ -65,18 +82,27 @@ def _find_calendar_by_name(calendars: list, name: str):
 
 
 def _get_write_calendar(client: caldav.DAVClient, user_id: int):
+    cached = _calendar_cache.get(user_id)
+    if cached is not None:
+        return cached
+
     calendars = _get_all_calendars(client)
     available = [c.name for c in calendars]
     cal_name = settings.get_calendar_name(user_id) if settings else None
+    selected = None
     if cal_name:
         found = _find_calendar_by_name(calendars, cal_name)
         if found:
-            logger.info(f"Selected calendar '{found.name}' for user {user_id} (matched config '{cal_name}')")
-            return found
-        logger.warning(f"Calendar '{cal_name}' not found among {available}; falling back to '{calendars[0].name}'")
+            logger.info(f"Resolved calendar '{found.name}' for user {user_id} (matched config '{cal_name}') — caching")
+            selected = found
+        else:
+            logger.warning(f"Calendar '{cal_name}' not found among {available}; falling back to '{calendars[0].name}'")
     else:
         logger.info(f"No calendar configured for user {user_id}; using first calendar '{calendars[0].name}' (available: {available})")
-    return calendars[0]
+    if selected is None:
+        selected = calendars[0]
+    _calendar_cache[user_id] = selected
+    return selected
 
 
 def _ensure_loaded(event) -> None:
@@ -281,6 +307,9 @@ def _add_event_sync(user_id: int, title: str, start: datetime, end: datetime,
         }, None
     except Exception as e:
         cal_name = cal.name if cal is not None else '?'
+        # Invalidate cached client/calendar so the next attempt re-resolves
+        # rather than reusing a possibly-stale reference.
+        _invalidate_user_cache(user_id)
         is_auth_err = (CalDAVAuthorizationError is not None and isinstance(e, CalDAVAuthorizationError)) \
             or 'Forbidden' in str(e)
         if is_auth_err:
