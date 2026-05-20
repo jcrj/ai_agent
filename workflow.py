@@ -2,13 +2,9 @@ import re
 import time
 import logging
 import httpx
-from functools import wraps
 from datetime import datetime, timezone, timedelta
 
-from agno.agent import Agent
-from agno.workflow.router import Router
-from agno.workflow.step import Step
-from agno.workflow.types import StepInput, StepOutput
+from agno.tools.decorator import tool
 
 from config import settings, SYSTEM_PROMPT, PARENT_CATEGORIES
 from db import (
@@ -23,7 +19,6 @@ from db import (
     tool_get_summary,
     tool_get_recent_expenses,
 )
-from models import InitialOutput
 from calendar_tool import (
     list_events as cal_list_events,
     add_event as cal_add_event,
@@ -54,16 +49,14 @@ if settings:
 
 _fx_cache: dict = {}
 _fx_cache_timestamp: float = 0.0
-_FX_CACHE_TTL_SECONDS = 24 * 60 * 60  # Refresh every 24 hours
+_FX_CACHE_TTL_SECONDS = 24 * 60 * 60
 
 
 class FxConversionError(Exception):
-    """Raised when currency conversion fails."""
     pass
 
 
 async def _get_sgd_rate(currency: str) -> float:
-    """Get the exchange rate from `currency` to SGD. Raises FxConversionError on failure."""
     global _fx_cache, _fx_cache_timestamp
 
     now = time.monotonic()
@@ -80,20 +73,18 @@ async def _get_sgd_rate(currency: str) -> float:
                     raise FxConversionError("FX API returned empty rates.")
         except httpx.HTTPError as e:
             logger.error(f"FX API request failed: {e}")
-            # If we have stale cache, use it with a warning rather than failing
             if _fx_cache:
                 logger.warning("Using stale FX cache due to API failure.")
             else:
                 raise FxConversionError(f"Unable to fetch exchange rates and no cached rates available: {e}")
 
-    currency_upper = currency.upper()
-    rate = _fx_cache.get(currency_upper)
+    rate = _fx_cache.get(currency.upper())
     if rate is None:
-        raise FxConversionError(f"Unknown currency code: {currency_upper}. Could not convert to SGD.")
+        raise FxConversionError(f"Unknown currency code: {currency.upper()}. Could not convert to SGD.")
     return rate
 
 
-# ─── Helpers ──────────────────────────────────────────────────────────────────
+# ─── Date helpers ─────────────────────────────────────────────────────────────
 
 _SGT = timezone(timedelta(hours=8))
 
@@ -106,8 +97,6 @@ def _format_date(dt: datetime) -> str:
     return dt.strftime('%Y-%m-%d')
 
 
-# ─── Python-based relative date resolver ─────────────────────────────────────
-
 _DAY_NAMES = {
     'monday': 0, 'tuesday': 1, 'wednesday': 2, 'thursday': 3,
     'friday': 4, 'saturday': 5, 'sunday': 6,
@@ -117,69 +106,46 @@ _DAY_NAMES = {
 
 
 def _resolve_relative_date(reference: str | None, now: datetime) -> datetime | None:
-    """
-    Parse common relative date references in Python instead of relying on the LLM.
-    Returns a datetime if successfully parsed, None otherwise.
-    """
     if not reference:
         return None
-
     ref = reference.strip().lower()
-
-    # "today"
     if ref == 'today':
         return now
-
-    # "yesterday"
     if ref == 'yesterday':
         return now - timedelta(days=1)
-
-    # "N days ago"
     m = re.match(r'(\d+)\s+days?\s+ago', ref)
     if m:
         return now - timedelta(days=int(m.group(1)))
-
-    # "last [day]" or "on [day]" or just "[day]"
     cleaned = re.sub(r'^(last|on|this past)\s+', '', ref)
     if cleaned in _DAY_NAMES:
         target_weekday = _DAY_NAMES[cleaned]
         current_weekday = now.weekday()
         days_back = (current_weekday - target_weekday) % 7
         if days_back == 0:
-            days_back = 7  # "on saturday" when today is saturday means last saturday
+            days_back = 7
         return now - timedelta(days=days_back)
-
-    # "N weeks ago"
     m = re.match(r'(\d+)\s+weeks?\s+ago', ref)
     if m:
         return now - timedelta(weeks=int(m.group(1)))
-
     return None
 
 
-def _validate_and_fix_date(llm_date: datetime, date_reference: str | None, now: datetime) -> datetime:
-    """
-    Validate the LLM-extracted date. If it's unreasonable, try Python-based parsing.
-    Falls back to the LLM date if Python can't parse either.
-    """
-    # Try Python-based resolution first if we have a reference
-    python_date = _resolve_relative_date(date_reference, now)
-    if python_date is not None:
-        # Python calculation is more trustworthy than LLM date math
-        logger.info(f"Using Python-resolved date {_format_date(python_date)} for reference '{date_reference}' (LLM said {_format_date(llm_date)})")
-        return python_date
-
-    # Sanity check: if LLM date is more than 1 year away from now, it's likely wrong
-    # Normalize both to naive for comparison to avoid tz mismatch
-    llm_naive = llm_date.replace(tzinfo=None) if llm_date.tzinfo else llm_date
-    now_naive = now.replace(tzinfo=None) if now.tzinfo else now
-    delta = abs((llm_naive - now_naive).days)
-    if delta > 365:
-        logger.warning(f"LLM date {_format_date(llm_date)} is {delta} days from now, defaulting to today")
+def _resolve_date_arg(date_str: str | None, now: datetime) -> datetime:
+    """Resolve a date string (YYYY-MM-DD or relative phrase) to a SGT datetime."""
+    if not date_str:
         return now
+    try:
+        return datetime.strptime(date_str, '%Y-%m-%d').replace(tzinfo=_SGT)
+    except ValueError:
+        pass
+    resolved = _resolve_relative_date(date_str, now)
+    if resolved is not None:
+        return resolved
+    logger.warning(f"Could not parse date '{date_str}'; defaulting to today")
+    return now
 
-    return llm_date
 
+# ─── Display helpers ──────────────────────────────────────────────────────────
 
 ACTION_EMOJI = {
     'Add Expense': '✅ Saved',
@@ -211,376 +177,438 @@ def _category_label(category: str, parent_category: str | None) -> str:
     return f"{emoji} {category}".strip()
 
 
-# ─── Agents ───────────────────────────────────────────────────────────────────
-# Single interpret agent handles classification AND field extraction in one call.
-# Chat agent uses a minimal prompt since it only needs conversational ability.
+# ─── Target resolution ────────────────────────────────────────────────────────
 
-_CHAT_PROMPT = "You are a helpful personal butler. Be concise and friendly. CRITICAL: NEVER print a Telegram ID number to the user. Always refer to people by their name."
+def _resolve_target(target_user_id: int | None, run_context) -> tuple[int, str]:
+    """Default target to the requester unless the LLM explicitly named a partner
+    whose name appears in the user message. Returns (telegram_id, user_name)."""
+    state = getattr(run_context, 'session_state', None) or {}
+    requester_id = state.get('requester_id', 0)
+    requester_name = state.get('requester_name', 'Unknown')
+    user_message = state.get('user_message', '')
 
-_base = dict(model=model, description=SYSTEM_PROMPT) if model else {}
+    if target_user_id is None or target_user_id == requester_id:
+        return requester_id, requester_name
 
-interpret_agent = Agent(**_base, output_schema=InitialOutput) if model else None
-chat_agent = Agent(model=model, description=_CHAT_PROMPT) if model else None
+    target_name = settings.get_name_for_id(target_user_id) if settings else None
+    if not target_name:
+        logger.warning(f"Unknown target_user_id={target_user_id}; using requester {requester_id}")
+        return requester_id, requester_name
 
-# ─── Interpret Step ───────────────────────────────────────────────────────────
-
-interpret_step = Step(name='Interpret', agent=interpret_agent)
-
-# ─── Action Executors (no second LLM call) ───────────────────────────────────
-
-
-def _timed(label: str):
-    """Log the wall-clock time spent inside a step executor."""
-    def deco(fn):
-        @wraps(fn)
-        async def wrapper(*args, **kwargs):
-            t0 = time.monotonic()
-            try:
-                return await fn(*args, **kwargs)
-            finally:
-                logger.info(f"STEP_TIMING {label}={time.monotonic() - t0:.2f}s")
-        return wrapper
-    return deco
-
-
-def _extract_user_request(workflow_input) -> str:
-    """Pull the raw 'USER REQUEST:' text back out of the enriched prompt."""
-    if isinstance(workflow_input, str) and 'USER REQUEST:' in workflow_input:
-        return workflow_input.split('USER REQUEST:', 1)[1].strip()
-    return workflow_input if isinstance(workflow_input, str) else ''
-
-
-def _normalize_interpret(interpret: InitialOutput, now: datetime, user_request: str = '') -> InitialOutput:
-    """Fill in fields that DeepSeek sometimes returns as null, and override
-    target_* back to the requester if the LLM picked a partner whose name
-    isn't actually in the user's message (defensive against DeepSeek
-    hallucinating the partner as the subject)."""
-    if (interpret.target_telegram_id
-            and interpret.target_telegram_id != interpret.telegram_id
-            and interpret.target_user_name
-            and user_request
-            and interpret.target_user_name.lower() not in user_request.lower()):
+    if user_message and target_name.lower() not in user_message.lower():
         logger.warning(
-            f"LLM set target to '{interpret.target_user_name}' but that name is not in the user message; "
-            f"overriding to requester '{interpret.user_name}'"
+            f"LLM set target to '{target_name}' but that name is not in the user message; "
+            f"overriding to requester '{requester_name}'"
         )
-        interpret.target_telegram_id = interpret.telegram_id
-        interpret.target_user_name = interpret.user_name
+        return requester_id, requester_name
 
-    if not interpret.target_telegram_id:
-        interpret.target_telegram_id = interpret.telegram_id
-    if not interpret.target_user_name:
-        interpret.target_user_name = interpret.user_name
-    if not interpret.currency:
-        interpret.currency = 'SGD'
-    if not interpret.date:
-        interpret.date = now
-    return interpret
+    return target_user_id, target_name
 
 
-@_timed("add_expense")
-async def add_expense_executor(step_input: StepInput) -> StepOutput:
-    now = _current_sgt()
-    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), now, _extract_user_request(step_input.input))
-
-    interpret.date = _validate_and_fix_date(interpret.date, interpret.date_reference, now)
-
-    # FX conversion (Python, not LLM)
-    if interpret.currency != 'SGD':
-        try:
-            rate = await _get_sgd_rate(interpret.currency)
-        except FxConversionError as e:
-            return StepOutput(content=f"❌ Currency conversion failed: {e}")
-        if interpret.amount is not None:
-            interpret.amount = round(interpret.amount / rate, 2)
-        interpret.parent_category = PARENT_CATEGORIES[0]
-        interpret.currency = 'SGD'
-
-    date_str = _format_date(interpret.date)
-    schema = AddExpenseSchema(
-        telegram_id=interpret.target_telegram_id,
-        user_name=interpret.target_user_name,
-        date=date_str,
-        category=interpret.category,
-        amount=interpret.amount,
-        comments=interpret.comments,
-        parent_category=interpret.parent_category,
-    )
-    result = await tool_add_expense(schema)
-
-    if 'ERROR' in result:
-        return StepOutput(content=f"❌ {result}")
-
-    uid_match = re.search(r'The UID is (\d+)', result)
-    uid_str = f" (UID {uid_match.group(1)})" if uid_match else ""
-
-    label = ACTION_EMOJI['Add Expense']
-    cat_label = _category_label(interpret.category, interpret.parent_category)
-    lines = [
-        f"{label}: {cat_label} ${interpret.amount:.2f}",
-        f"📅 {date_str}",
-        f"📝 {interpret.comments}{uid_str}",
-    ]
-    return StepOutput(content='\n'.join(lines))
+def _log_timing(label: str, t0: float) -> None:
+    logger.info(f"TOOL_TIMING {label}={time.monotonic() - t0:.2f}s")
 
 
-@_timed("modify_expense")
-async def modify_expense_executor(step_input: StepInput) -> StepOutput:
-    now = _current_sgt()
-    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), now, _extract_user_request(step_input.input))
+# ─── Tools ────────────────────────────────────────────────────────────────────
 
-    interpret.date = _validate_and_fix_date(interpret.date, interpret.date_reference, now)
+@tool(stop_after_tool_call=True, show_result=True)
+async def add_expense(
+    amount: float,
+    category: str,
+    comments: str,
+    date: str | None = None,
+    currency: str = "SGD",
+    target_user_id: int | None = None,
+    run_context=None,
+) -> str:
+    """Record a new expense for the requester (or their partner if explicitly named).
 
-    # FX conversion (Python, not LLM)
-    if interpret.currency != 'SGD':
-        try:
-            rate = await _get_sgd_rate(interpret.currency)
-        except FxConversionError as e:
-            return StepOutput(content=f"❌ Currency conversion failed: {e}")
-        if interpret.new_amount is not None:
-            interpret.new_amount = round(interpret.new_amount / rate, 2)
-        interpret.parent_category = PARENT_CATEGORIES[0]
-        interpret.currency = 'SGD'
+    Args:
+        amount: The amount spent, as the user stated it (positive number, may be non-SGD).
+        category: One of: Food, Groceries, Transport, Shopping, Health, Entertainment, Travel, Bills, Gifts, Education, Fitness, Personal Care, Other.
+        comments: Short description of the expense (e.g. "McDonald's lunch").
+        date: YYYY-MM-DD or relative phrase like 'yesterday', 'last saturday'. Defaults to today.
+        currency: ISO code (e.g. 'USD', 'JPY'). Only set if user explicitly stated a non-SGD currency.
+        target_user_id: Telegram ID of the partner. LEAVE NULL by default; only set when the user explicitly names a partner.
+    """
+    t0 = time.monotonic()
+    try:
+        user_id, user_name = _resolve_target(target_user_id, run_context)
+        now = _current_sgt()
+        date_resolved = _resolve_date_arg(date, now)
 
-    # If user specified a relative date reference, use Python-resolved date
-    if interpret.date_reference:
-        interpret.new_date = _format_date(interpret.date)
+        parent_category = None
+        if currency.upper() != 'SGD':
+            try:
+                rate = await _get_sgd_rate(currency)
+            except FxConversionError as e:
+                return f"❌ Currency conversion failed: {e}"
+            amount = round(amount / rate, 2)
+            parent_category = PARENT_CATEGORIES[0]
 
-    updates = {}
-    if interpret.new_amount is not None:
-        updates['new_amount'] = interpret.new_amount
-    if interpret.new_category is not None:
-        updates['new_category'] = interpret.new_category
-    if interpret.new_comments is not None:
-        updates['new_comments'] = interpret.new_comments
-    if interpret.new_date is not None:
-        updates['new_date'] = interpret.new_date
-    if interpret.parent_category is not None:
-        updates['parent_category'] = interpret.parent_category
+        date_str = _format_date(date_resolved)
+        schema = AddExpenseSchema(
+            telegram_id=user_id,
+            user_name=user_name,
+            date=date_str,
+            category=category,
+            amount=amount,
+            comments=comments,
+            parent_category=parent_category,
+        )
+        result = await tool_add_expense(schema)
 
-    schema = ModifyExpenseSchema(
-        telegram_id=interpret.target_telegram_id,
-        uid=interpret.uid,
-        **updates,
-    )
-    result = await tool_modify_expense(schema)
+        if 'ERROR' in result:
+            return f"❌ {result}"
 
-    if 'ERROR' in result:
-        return StepOutput(content=f"❌ {result}")
+        uid_match = re.search(r'The UID is (\d+)', result)
+        uid_str = f" (UID {uid_match.group(1)})" if uid_match else ""
 
-    label = ACTION_EMOJI['Modify Expense']
-    lines = [f"{label}: UID {interpret.uid}"]
-    if interpret.new_amount is not None:
-        cat = interpret.new_category or ''
-        cat_label = _category_label(cat, interpret.parent_category) if cat else ''
-        amount_line = f"💰 {cat_label} ${interpret.new_amount:.2f}".strip()
-        lines.append(amount_line)
-    elif interpret.new_category is not None:
-        lines.append(f"🏷️ {_category_label(interpret.new_category, interpret.parent_category)}")
-    if interpret.new_date:
-        lines.append(f"📅 {interpret.new_date}")
-    if interpret.new_comments:
-        lines.append(f"📝 {interpret.new_comments}")
-
-    return StepOutput(content='\n'.join(lines))
-
-
-@_timed("delete_expense")
-async def delete_executor(step_input: StepInput) -> StepOutput:
-    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), _current_sgt(), _extract_user_request(step_input.input))
-    schema = DeleteExpenseSchema(
-        telegram_id=interpret.target_telegram_id,
-        uid=interpret.uid,
-    )
-    result = await tool_delete_expense(schema)
-    if 'ERROR' in result:
-        return StepOutput(content=f"❌ {result}")
-    return StepOutput(content=f"🗑️ Deleted: UID {interpret.uid}")
+        label = ACTION_EMOJI['Add Expense']
+        cat_label = _category_label(category, parent_category)
+        return '\n'.join([
+            f"{label}: {cat_label} ${amount:.2f}",
+            f"📅 {date_str}",
+            f"📝 {comments}{uid_str}",
+        ])
+    finally:
+        _log_timing("add_expense", t0)
 
 
-@_timed("summary")
-async def summary_executor(step_input: StepInput) -> StepOutput:
-    now = _current_sgt()
-    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), now, _extract_user_request(step_input.input))
-    today = _format_date(now)
-    month_start = _format_date(now.replace(day=1))
+@tool(stop_after_tool_call=True, show_result=True)
+async def modify_expense(
+    uid: int,
+    new_amount: float | None = None,
+    new_category: str | None = None,
+    new_comments: str | None = None,
+    new_date: str | None = None,
+    currency: str = "SGD",
+    target_user_id: int | None = None,
+    run_context=None,
+) -> str:
+    """Update an existing expense by its UID. Only fields you pass are changed.
 
-    schema = GetSummarySchema(
-        telegram_id=interpret.target_telegram_id,
-        start_date=interpret.start_date or month_start,
-        end_date=interpret.end_date or today,
-    )
-    result = await tool_get_summary(schema)
+    Args:
+        uid: The expense's unique integer ID.
+        new_amount: New amount in the given currency.
+        new_category: New category (same allowed list as add_expense).
+        new_comments: New description.
+        new_date: YYYY-MM-DD or relative phrase like 'yesterday'.
+        currency: ISO code if new_amount is non-SGD. Defaults to 'SGD'.
+        target_user_id: Same rules as add_expense; leave null by default.
+    """
+    t0 = time.monotonic()
+    try:
+        user_id, _ = _resolve_target(target_user_id, run_context)
+        now = _current_sgt()
 
-    if 'ERROR' in result:
-        return StepOutput(content=f"❌ {result}")
+        parent_category = None
+        if new_amount is not None and currency.upper() != 'SGD':
+            try:
+                rate = await _get_sgd_rate(currency)
+            except FxConversionError as e:
+                return f"❌ Currency conversion failed: {e}"
+            new_amount = round(new_amount / rate, 2)
+            parent_category = PARENT_CATEGORIES[0]
 
-    cat_filter = interpret.category_filter
+        resolved_date_str = None
+        if new_date:
+            resolved_date_str = _format_date(_resolve_date_arg(new_date, now))
 
-    if cat_filter:
-        # Single-category answer
+        updates = {}
+        if new_amount is not None:
+            updates['new_amount'] = new_amount
+        if new_category is not None:
+            updates['new_category'] = new_category
+        if new_comments is not None:
+            updates['new_comments'] = new_comments
+        if resolved_date_str is not None:
+            updates['new_date'] = resolved_date_str
+        if parent_category is not None:
+            updates['parent_category'] = parent_category
+
+        schema = ModifyExpenseSchema(telegram_id=user_id, uid=uid, **updates)
+        result = await tool_modify_expense(schema)
+
+        if 'ERROR' in result:
+            return f"❌ {result}"
+
+        label = ACTION_EMOJI['Modify Expense']
+        lines = [f"{label}: UID {uid}"]
+        if new_amount is not None:
+            cat = new_category or ''
+            cat_label = _category_label(cat, parent_category) if cat else ''
+            amount_line = f"💰 {cat_label} ${new_amount:.2f}".strip()
+            lines.append(amount_line)
+        elif new_category is not None:
+            lines.append(f"🏷️ {_category_label(new_category, parent_category)}")
+        if resolved_date_str:
+            lines.append(f"📅 {resolved_date_str}")
+        if new_comments:
+            lines.append(f"📝 {new_comments}")
+        return '\n'.join(lines)
+    finally:
+        _log_timing("modify_expense", t0)
+
+
+@tool(stop_after_tool_call=True, show_result=True)
+async def delete_expense(
+    uid: int,
+    target_user_id: int | None = None,
+    run_context=None,
+) -> str:
+    """Delete an expense by its UID. Only the owner can delete.
+
+    Args:
+        uid: The expense's unique integer ID.
+        target_user_id: Same rules as add_expense; leave null by default.
+    """
+    t0 = time.monotonic()
+    try:
+        user_id, _ = _resolve_target(target_user_id, run_context)
+        schema = DeleteExpenseSchema(telegram_id=user_id, uid=uid)
+        result = await tool_delete_expense(schema)
+        if 'ERROR' in result:
+            return f"❌ {result}"
+        return f"🗑️ Deleted: UID {uid}"
+    finally:
+        _log_timing("delete_expense", t0)
+
+
+@tool(stop_after_tool_call=True, show_result=True)
+async def get_summary(
+    start_date: str | None = None,
+    end_date: str | None = None,
+    category_filter: str | None = None,
+    target_user_id: int | None = None,
+    run_context=None,
+) -> str:
+    """Summarise expenses over a date range. Defaults to the current month if dates are omitted.
+
+    Args:
+        start_date: YYYY-MM-DD. Defaults to the first day of the current month.
+        end_date: YYYY-MM-DD. Defaults to today.
+        category_filter: If the user asks about a single category, pass its name (e.g. 'Food').
+        target_user_id: Same rules as add_expense; leave null by default.
+    """
+    t0 = time.monotonic()
+    try:
+        user_id, user_name = _resolve_target(target_user_id, run_context)
+        now = _current_sgt()
+        today = _format_date(now)
+        month_start = _format_date(now.replace(day=1))
+
+        schema = GetSummarySchema(
+            telegram_id=user_id,
+            start_date=start_date or month_start,
+            end_date=end_date or today,
+        )
+        result = await tool_get_summary(schema)
+
+        if 'ERROR' in result:
+            return f"❌ {result}"
+
+        if category_filter:
+            for line in result.splitlines():
+                if line.startswith(category_filter + ':'):
+                    _, amt = line.split(':', 1)
+                    emoji = CATEGORY_EMOJI.get(category_filter, '📦')
+                    header = f"{emoji} {category_filter} for {user_name} ({schema.start_date} to {schema.end_date})"
+                    return f"{header}\n💰 Total: {amt.strip()}"
+            emoji = CATEGORY_EMOJI.get(category_filter, '📦')
+            return f"{emoji} No {category_filter} expenses for {user_name} between {schema.start_date} and {schema.end_date}."
+
+        lines = [f"📊 Summary for {user_name} ({schema.start_date} to {schema.end_date})"]
+        warning_lines = []
         for line in result.splitlines():
-            if line.startswith(cat_filter + ':'):
-                _, amt = line.split(':', 1)
-                emoji = CATEGORY_EMOJI.get(cat_filter, '📦')
-                header = f"{emoji} {cat_filter} for {interpret.target_user_name} ({schema.start_date} to {schema.end_date})"
-                return StepOutput(content=f"{header}\n💰 Total: {amt.strip()}")
-        # Category found but $0 spent
-        emoji = CATEGORY_EMOJI.get(cat_filter, '📦')
-        return StepOutput(content=f"{emoji} No {cat_filter} expenses for {interpret.target_user_name} between {schema.start_date} and {schema.end_date}.")
-
-    # Full summary — only parse known category lines
-    lines = [f"📊 Summary for {interpret.target_user_name} ({schema.start_date} to {schema.end_date})"]
-    warning_lines = []
-    for line in result.splitlines():
-        if line.startswith('Total Spent'):
-            lines.append(f"💰 {line}")
-        elif line.startswith('Transactions'):
-            lines.append(f"🔢 {line}")
-        elif line.startswith('WARNING'):
-            warning_lines.append(f"⚠️ {line}")
-        elif ':' in line and not line.startswith('---') and not line.startswith('SUMMARY'):
-            cat = line.split(':', 1)[0].strip()
-            if cat in CATEGORY_EMOJI:
-                emoji = CATEGORY_EMOJI[cat]
-                lines.append(f"{emoji} {line.strip()}")
-
-    lines.extend(warning_lines)
-    return StepOutput(content='\n'.join(lines))
+            if line.startswith('Total Spent'):
+                lines.append(f"💰 {line}")
+            elif line.startswith('Transactions'):
+                lines.append(f"🔢 {line}")
+            elif line.startswith('WARNING'):
+                warning_lines.append(f"⚠️ {line}")
+            elif ':' in line and not line.startswith('---') and not line.startswith('SUMMARY'):
+                cat = line.split(':', 1)[0].strip()
+                if cat in CATEGORY_EMOJI:
+                    emoji = CATEGORY_EMOJI[cat]
+                    lines.append(f"{emoji} {line.strip()}")
+        lines.extend(warning_lines)
+        return '\n'.join(lines)
+    finally:
+        _log_timing("summary", t0)
 
 
-@_timed("list_expenses")
-async def list_executor(step_input: StepInput) -> StepOutput:
-    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), _current_sgt(), _extract_user_request(step_input.input))
-    schema = GetRecentExpensesSchema(
-        telegram_id=interpret.target_telegram_id,
-        limit=interpret.list_limit or 10,
-    )
-    result = await tool_get_recent_expenses(schema)
+@tool(stop_after_tool_call=True, show_result=True)
+async def list_recent_expenses(
+    limit: int = 10,
+    target_user_id: int | None = None,
+    run_context=None,
+) -> str:
+    """List the N most recent expenses.
 
-    if 'ERROR' in result:
-        return StepOutput(content=f"❌ {result}")
+    Args:
+        limit: How many expenses to return. Defaults to 10.
+        target_user_id: Same rules as add_expense; leave null by default.
+    """
+    t0 = time.monotonic()
+    try:
+        user_id, user_name = _resolve_target(target_user_id, run_context)
+        schema = GetRecentExpensesSchema(telegram_id=user_id, limit=limit)
+        result = await tool_get_recent_expenses(schema)
 
-    lines = [f"📄 Last {interpret.list_limit or 10} expenses for {interpret.target_user_name}:"]
-    for i, line in enumerate(result.splitlines()[1:], 1):  # skip header line
-        parts = line.split(' | ')
-        if len(parts) >= 5:
-            uid, date, cat, amt, comments = parts[0], parts[1], parts[2], parts[3], parts[4]
-            emoji = CATEGORY_EMOJI.get(cat.strip(), '📦')
-            lines.append(f"{i}. [{uid.strip()}] 📅 {date.strip()} {emoji} {cat.strip()}: {amt.strip()} — {comments.strip()}")
-        else:
-            lines.append(f"{i}. {line.strip()}")
+        if 'ERROR' in result:
+            return f"❌ {result}"
 
-    return StepOutput(content='\n'.join(lines))
-
-
-@_timed("chat")
-async def chat_executor(step_input: StepInput) -> StepOutput:
-    # Pass the original enriched prompt directly — no second LLM call wasted re-reading it
-    response = await chat_agent.arun(step_input.input)
-    return StepOutput(content=response.content)
-
-
-# ─── Calendar Executors ──────────────────────────────────────────────────────
-
-
-@_timed("list_events")
-async def list_events_executor(step_input: StepInput) -> StepOutput:
-    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), _current_sgt(), _extract_user_request(step_input.input))
-    days = interpret.list_days_ahead or 7
-    result = await cal_list_events(
-        user_id=interpret.target_telegram_id,
-        user_name=interpret.target_user_name,
-        days_ahead=days,
-    )
-    return StepOutput(content=result)
+        lines = [f"📄 Last {limit} expenses for {user_name}:"]
+        for i, line in enumerate(result.splitlines()[1:], 1):
+            parts = line.split(' | ')
+            if len(parts) >= 5:
+                uid, date_, cat, amt, comments = parts[0], parts[1], parts[2], parts[3], parts[4]
+                emoji = CATEGORY_EMOJI.get(cat.strip(), '📦')
+                lines.append(f"{i}. [{uid.strip()}] 📅 {date_.strip()} {emoji} {cat.strip()}: {amt.strip()} — {comments.strip()}")
+            else:
+                lines.append(f"{i}. {line.strip()}")
+        return '\n'.join(lines)
+    finally:
+        _log_timing("list_expenses", t0)
 
 
-@_timed("add_event")
-async def add_event_executor(step_input: StepInput) -> StepOutput:
-    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), _current_sgt(), _extract_user_request(step_input.input))
-    if not interpret.event_title or not interpret.event_start_iso:
-        return StepOutput(content="❌ Need both an event title and start time to add an event.")
-    result = await cal_add_event(
-        user_id=interpret.target_telegram_id,
-        title=interpret.event_title,
-        start_iso=interpret.event_start_iso,
-        end_iso=interpret.event_end_iso,
-        location=interpret.event_location,
-        description=interpret.event_description,
-    )
-    return StepOutput(content=result)
+@tool(stop_after_tool_call=True, show_result=True)
+async def list_events(
+    days_ahead: int = 7,
+    target_user_id: int | None = None,
+    run_context=None,
+) -> str:
+    """List upcoming calendar events from the requester's iCloud calendar.
+
+    Args:
+        days_ahead: How many days into the future to look. Defaults to 7.
+        target_user_id: Same rules as add_expense; leave null by default.
+    """
+    t0 = time.monotonic()
+    try:
+        user_id, user_name = _resolve_target(target_user_id, run_context)
+        return await cal_list_events(user_id=user_id, user_name=user_name, days_ahead=days_ahead)
+    finally:
+        _log_timing("list_events", t0)
 
 
-@_timed("modify_event")
-async def modify_event_executor(step_input: StepInput) -> StepOutput:
-    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), _current_sgt(), _extract_user_request(step_input.input))
-    result = await cal_modify_event(
-        user_id=interpret.target_telegram_id,
-        match_reference=interpret.event_match_reference,
-        index=interpret.event_index,
-        new_title=interpret.new_event_title,
-        new_start_iso=interpret.new_event_start_iso,
-        new_end_iso=interpret.new_event_end_iso,
-        new_location=interpret.new_event_location,
-        new_description=interpret.new_event_description,
-    )
-    return StepOutput(content=result)
+@tool(stop_after_tool_call=True, show_result=True)
+async def add_event(
+    title: str,
+    start_iso: str,
+    end_iso: str | None = None,
+    location: str | None = None,
+    description: str | None = None,
+    target_user_id: int | None = None,
+    run_context=None,
+) -> str:
+    """Create a calendar event in the requester's iCloud calendar.
+
+    Args:
+        title: Event title.
+        start_iso: Start datetime in ISO 8601 (YYYY-MM-DDTHH:MM:SS), SGT assumed.
+        end_iso: End datetime in ISO 8601. If omitted, defaults to one hour after start.
+        location: Optional event location.
+        description: Optional event description.
+        target_user_id: Same rules as add_expense; leave null by default.
+    """
+    t0 = time.monotonic()
+    try:
+        user_id, _ = _resolve_target(target_user_id, run_context)
+        return await cal_add_event(
+            user_id=user_id,
+            title=title,
+            start_iso=start_iso,
+            end_iso=end_iso,
+            location=location,
+            description=description,
+        )
+    finally:
+        _log_timing("add_event", t0)
 
 
-@_timed("delete_event")
-async def delete_event_executor(step_input: StepInput) -> StepOutput:
-    interpret: InitialOutput = _normalize_interpret(step_input.get_step_content('Interpret'), _current_sgt(), _extract_user_request(step_input.input))
-    result = await cal_delete_event(
-        user_id=interpret.target_telegram_id,
-        match_reference=interpret.event_match_reference,
-        index=interpret.event_index,
-    )
-    return StepOutput(content=result)
+@tool(stop_after_tool_call=True, show_result=True)
+async def modify_event(
+    match_reference: str | None = None,
+    index: int | None = None,
+    new_title: str | None = None,
+    new_start_iso: str | None = None,
+    new_end_iso: str | None = None,
+    new_location: str | None = None,
+    new_description: str | None = None,
+    target_user_id: int | None = None,
+    run_context=None,
+) -> str:
+    """Update a calendar event. Identify it either by a descriptive reference (fuzzy match)
+    or by the 1-based index from the most recently listed events.
+
+    Args:
+        match_reference: Distinctive words from the event title (e.g. 'dentist appointment').
+        index: 1-based numeric index if the user explicitly says 'event 3' after listing.
+        new_title: New event title.
+        new_start_iso: New start datetime in ISO 8601 (SGT).
+        new_end_iso: New end datetime in ISO 8601 (SGT).
+        new_location: New location.
+        new_description: New description.
+        target_user_id: Same rules as add_expense; leave null by default.
+    """
+    t0 = time.monotonic()
+    try:
+        user_id, _ = _resolve_target(target_user_id, run_context)
+        return await cal_modify_event(
+            user_id=user_id,
+            match_reference=match_reference,
+            index=index,
+            new_title=new_title,
+            new_start_iso=new_start_iso,
+            new_end_iso=new_end_iso,
+            new_location=new_location,
+            new_description=new_description,
+        )
+    finally:
+        _log_timing("modify_event", t0)
 
 
-# ─── Steps ────────────────────────────────────────────────────────────────────
+@tool(stop_after_tool_call=True, show_result=True)
+async def delete_event(
+    match_reference: str | None = None,
+    index: int | None = None,
+    target_user_id: int | None = None,
+    run_context=None,
+) -> str:
+    """Delete a calendar event. Identify it by a descriptive reference (fuzzy match)
+    or by the 1-based index from the most recently listed events.
 
-add_expense_step = Step(name='Add Expense', executor=add_expense_executor)
-modify_expense_step = Step(name='Modify Expense', executor=modify_expense_executor)
-delete_expense_step = Step(name='Delete Expense', executor=delete_executor)
-summary_step = Step(name='Summary', executor=summary_executor)
-list_step = Step(name='List', executor=list_executor)
-list_events_step = Step(name='List Events', executor=list_events_executor)
-add_event_step = Step(name='Add Event', executor=add_event_executor)
-modify_event_step = Step(name='Modify Event', executor=modify_event_executor)
-delete_event_step = Step(name='Delete Event', executor=delete_event_executor)
-chat_step = Step(name='General Chat', executor=chat_executor)
-
-# ─── Router ───────────────────────────────────────────────────────────────────
-
-
-def route_actions(step_input: StepInput) -> str:
-    content = step_input.get_step_content('Interpret')
-    if not hasattr(content, 'action'):
-        # Structured parse failed; agno returned the raw LLM string. Fall back to chat.
-        logger.warning(f"Interpret step returned non-structured content ({type(content).__name__}); routing to General Chat")
-        return 'General Chat'
-    return content.action
+    Args:
+        match_reference: Distinctive words from the event title.
+        index: 1-based numeric index if the user explicitly says 'event 3' after listing.
+        target_user_id: Same rules as add_expense; leave null by default.
+    """
+    t0 = time.monotonic()
+    try:
+        user_id, _ = _resolve_target(target_user_id, run_context)
+        return await cal_delete_event(
+            user_id=user_id,
+            match_reference=match_reference,
+            index=index,
+        )
+    finally:
+        _log_timing("delete_event", t0)
 
 
-router = Router(
-    name='Action Router',
-    description='Routes to the correct action based on interpreted intent',
-    selector=route_actions,
-    choices=[
-        add_expense_step,
-        modify_expense_step,
-        delete_expense_step,
-        summary_step,
-        list_step,
-        list_events_step,
-        add_event_step,
-        modify_event_step,
-        delete_event_step,
-        chat_step,
-    ],
-)
+# ─── Tools registry ───────────────────────────────────────────────────────────
+# Exported so main.py can wire them into the EnrichedAgent without reaching
+# into agno's Agent internals.
 
-# ─── Workflow components are exported as module-level symbols ─────────────────
-# interpret_step and router are consumed by main.py to build the EnrichedWorkflow
+TOOLS = [
+    add_expense,
+    modify_expense,
+    delete_expense,
+    get_summary,
+    list_recent_expenses,
+    list_events,
+    add_event,
+    modify_event,
+    delete_event,
+]
