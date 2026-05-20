@@ -25,22 +25,27 @@ If `Settings()` fails to construct, `settings` is set to `None` and the app degr
 
 ### Request flow
 
-Telegram → Cloud Run → FastAPI (`main.app`) → `TelegramAuthMiddleware` → AgentOS Telegram interface → `EnrichedWorkflow` → `interpret_step` → `router` → one action `Step` → reply text back to Telegram.
+Telegram → Cloud Run → FastAPI (`main.app`) → `TelegramAuthMiddleware` → AgentOS Telegram interface → `EnrichedAgent` (subclass of `agno.agent.Agent`) → LLM decides whether to reply directly (chat) or call exactly one tool → tool returns a user-facing string → reply text back to Telegram.
 
-### Key design choice: one LLM call per turn
+### Key design choice: tool-using agent, no structured-output classifier
 
-The whole pipeline uses **exactly one LLM invocation** for action requests. `interpret_agent` (in `workflow.py`) is the only agent with a structured `output_schema` (`InitialOutput` in `models.py`); it does *both* intent classification (`action` field, one of `config.ACTIONS`) and full field extraction (amount, category, dates, event details, etc.) in a single call. The downstream `Router` dispatches on `interpret.action` to a Python `executor` that talks to Firestore / CalDAV directly — no second LLM call. The `General Chat` action is the one exception: it falls through to `chat_agent`, which has a minimal prompt and no schema.
+A single `EnrichedAgent` in `main.py` holds 9 tools defined in `workflow.py` with `@tool(stop_after_tool_call=True)`. The model picks at most one tool per turn (`tool_call_limit=1`); if no tool fits, it just answers as chat. `stop_after_tool_call=True` means the tool's return string is the final reply — agno does *not* re-prompt the model to "naturalize" it, so action turns are one LLM round-trip.
 
-When adding a new action: extend `config.ACTIONS`, add the relevant fields to `InitialOutput`, write an `*_executor` in `workflow.py`, wrap it in a `Step`, and register it in the `Router.choices` list. The router selects by exact string match on the action name.
+When adding a new action: write a Python `@tool` function in `workflow.py`, append it to `TOOLS`. No router, no schema, no string-match dispatch — the LLM picks by tool name/docstring.
 
-### EnrichedWorkflow prompt injection
+### EnrichedAgent prompt injection + trusted requester state
 
-`main.EnrichedWorkflow.arun` overrides input before it reaches `interpret_agent` and prepends a `SYSTEM INFO:` block (current SGT time, requesting user's name + Telegram ID, both partner names + IDs). The LLM relies on this block to:
-- Distinguish the requester from the target (`target_telegram_id` differs from `telegram_id` only when the user says "for <partner>"),
-- Resolve relative dates against `Current Time (SGT)`,
-- Refer to people by name (the system prompt forbids leaking Telegram IDs to users).
+`main.EnrichedAgent.arun` does two things before delegating to `super().arun()`:
+1. **Prepends a `SYSTEM INFO:` block** to the input (current SGT time, requester name + Telegram ID, both partner names + IDs). The LLM reads this so it can refer to people by name and resolve relative dates.
+2. **Builds `session_state`** with the trusted `requester_id`, `requester_name`, and the raw `user_message` text. Tools read this via the `run_context` parameter — never trusting LLM-extracted identity.
 
-If you change the format of this block, update `SYSTEM_PROMPT` in `config.py` and the field descriptions in `models.py` together — the agent extracts those fields by reading the block.
+`workflow._resolve_target(target_user_id, run_context)` is the safety net: if a tool receives a `target_user_id` different from the requester, the partner's name must actually appear in the user's message text; otherwise it logs a warning and overrides back to the requester. This prevents the LLM from silently writing to the wrong partner's calendar/expenses.
+
+### LLM is not trusted for math or dates
+
+Two Python guardrails exist *because* the LLM gets these wrong:
+- **FX conversion** (`workflow._get_sgd_rate`): if `currency != "SGD"`, the tool fetches rates from `open.er-api.com` (24h cache, stale-cache fallback) and divides the amount itself.
+- **Date resolution** (`workflow._resolve_date_arg` + `_resolve_relative_date`): tools accept `date` as either YYYY-MM-DD or a relative phrase ("yesterday", "last saturday"). Python parses both; if both fail, defaults to today.
 
 ### LLM is not trusted for math or dates
 
@@ -61,11 +66,12 @@ Preserve this pattern when adding new actions — extract a raw reference and re
 
 ### Model swap
 
-`workflow.py` lazily imports `agno.models.deepseek.DeepSeek` or `agno.models.google.Gemini` based on `settings.model_provider`. Only the active provider's SDK actually needs to be importable; if no key is set for the configured provider, `model` stays `None` and `enriched_workflow` is never built — the app boots in health-check-only mode.
+`workflow.py` lazily imports `agno.models.deepseek.DeepSeek` or `agno.models.google.Gemini` based on `settings.model_provider`. Only the active provider's SDK actually needs to be importable; if no key is set for the configured provider, `model` stays `None` and `enriched_agent` is never built — the app boots in health-check-only mode.
 
 ## Conventions when editing
 
 - All times user-facing are SGT (UTC+8); use the `_SGT` constant, not a fresh `timezone(timedelta(hours=8))`.
 - Categories are validated against `db.ALLOWED_CATEGORIES`; emojis map in `workflow.CATEGORY_EMOJI`. Add to both when introducing a new category.
-- Executor output is plain text with leading emoji status (`✅`, `❌`, `🗑️`, etc.) — this goes straight to Telegram, so keep it short and don't include Markdown that the Telegram interface won't render.
+- Tool return strings are plain text with leading emoji status (`✅`, `❌`, `🗑️`, etc.) — they go straight to Telegram, so keep them short and don't include Markdown that the Telegram interface won't render.
 - Never echo Telegram IDs in user-facing strings (enforced by prompt, but watch error messages too).
+- Tools must declare a `run_context=None` parameter to receive the trusted session state; use `_resolve_target(target_user_id, run_context)` to get the real `(telegram_id, user_name)` rather than trusting LLM-supplied IDs.

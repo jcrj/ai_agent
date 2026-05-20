@@ -1,7 +1,6 @@
 import os
 
-# Suppress agno's outbound telemetry POSTs (one per workflow run) before any
-# agno import. Set both common spellings in case the library renames the var.
+# Suppress agno's outbound telemetry POSTs (one per run) before any agno import.
 os.environ.setdefault("AGNO_TELEMETRY", "false")
 os.environ.setdefault("AGNO_DISABLE_TELEMETRY", "true")
 
@@ -18,52 +17,61 @@ from datetime import datetime, timezone, timedelta
 from fastapi import FastAPI
 from starlette.responses import JSONResponse
 
-from config import settings
+from agno.agent import Agent
+
+from config import settings, SYSTEM_PROMPT
 from middleware import TelegramAuthMiddleware
-from workflow import interpret_step, router, model
+from workflow import TOOLS, model
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 _SGT = timezone(timedelta(hours=8))
 
-# ─── EnrichedWorkflow ────────────────────────────────────────────────────────
-# Subclasses Workflow to inject SYSTEM INFO (user identity, partner info, SGT time)
-# into every message before the interpret agent sees it.
-# This preserves the exact enriched prompt format that the LLM expects.
 
-from agno.workflow.workflow import Workflow
+# ─── EnrichedAgent ────────────────────────────────────────────────────────────
+# Subclasses Agent to inject SYSTEM INFO (current SGT time, requester identity,
+# both partner identities) into the prompt and to pass trusted requester state
+# to tools via session_state.
 
-
-class EnrichedWorkflow(Workflow):
+class EnrichedAgent(Agent):
     async def arun(self, input=None, *, user_id=None, **kwargs):
         t0 = time.monotonic()
         will_enrich = bool(input and isinstance(input, str) and settings)
         logger.info(f"WF_START input_type={type(input).__name__} user_id={user_id} will_enrich={will_enrich}")
+
+        original_text = input if isinstance(input, str) else ''
+        requester_id = 0
+        requester_name = "Unknown"
+        if user_id and settings:
+            try:
+                requester_id = int(user_id)
+                requester_name = settings.get_name_for_id(requester_id) or "Unknown"
+            except (ValueError, TypeError):
+                pass
+
         if will_enrich:
-            input = self._enrich(input, user_id)
+            input = self._enrich(original_text, requester_id, requester_name)
+
+        session_state = {
+            "requester_id": requester_id,
+            "requester_name": requester_name,
+            "user_message": original_text,
+        }
+
         try:
-            return await super().arun(input, user_id=user_id, **kwargs)
+            return await super().arun(input, user_id=user_id, session_state=session_state, **kwargs)
         finally:
             logger.info(f"WF_END elapsed={time.monotonic() - t0:.2f}s")
 
     @staticmethod
-    def _enrich(text: str, user_id_str: str | None) -> str:
+    def _enrich(text: str, requester_id: int, requester_name: str) -> str:
         current_sgt = datetime.now(_SGT).strftime("%Y-%m-%d %H:%M:%S")
-        user_name = "Unknown"
-        uid = 0
-        if user_id_str:
-            try:
-                uid = int(user_id_str)
-                user_name = settings.get_name_for_id(uid) or "Unknown"
-            except (ValueError, TypeError):
-                pass
-
         return (
             f"SYSTEM INFO:\n"
             f"Current Time (SGT): {current_sgt}\n"
-            f"User Name: {user_name}\n"
-            f"Telegram ID: {uid}\n"
+            f"User Name: {requester_name}\n"
+            f"Telegram ID: {requester_id}\n"
             f"Partner 1 Name: {settings.partner_1_name} (ID: {settings.partner_1_id})\n"
             f"Partner 2 Name: {settings.partner_2_name} (ID: {settings.partner_2_id})\n\n"
             f"USER REQUEST:\n"
@@ -71,16 +79,22 @@ class EnrichedWorkflow(Workflow):
         )
 
 
-# ─── Build the workflow ──────────────────────────────────────────────────────
+# ─── Build the enriched agent ─────────────────────────────────────────────────
 
-enriched_workflow = None
+enriched_agent = None
 if model:
-    enriched_workflow = EnrichedWorkflow(
-        name="Expense Tracker",
-        steps=[interpret_step, router],
+    enriched_agent = EnrichedAgent(
+        model=model,
+        description=SYSTEM_PROMPT,
+        tools=TOOLS,
+        tool_call_limit=1,
+        markdown=False,
     )
 
-logger.info(f"STARTUP: settings={'OK' if settings else 'MISSING'}, model={'OK' if model else 'MISSING'}, workflow={'OK' if enriched_workflow else 'MISSING'}, telegram_token={'OK' if settings and settings.telegram_token else 'MISSING'}")
+logger.info(
+    f"STARTUP: settings={'OK' if settings else 'MISSING'}, model={'OK' if model else 'MISSING'}, "
+    f"agent={'OK' if enriched_agent else 'MISSING'}, telegram_token={'OK' if settings and settings.telegram_token else 'MISSING'}"
+)
 
 # ─── Base FastAPI app (health check + auth middleware) ────────────────────────
 
@@ -99,20 +113,20 @@ async def health_check():
 
 app = base_app  # fallback if AgentOS can't be initialized
 
-if enriched_workflow and settings and settings.telegram_token:
+if enriched_agent and settings and settings.telegram_token:
     try:
         from agno.os.app import AgentOS
         from agno.os.interfaces.telegram import Telegram
 
         telegram_interface = Telegram(
-            workflow=enriched_workflow,
+            agent=enriched_agent,
             token=settings.telegram_token,
             streaming=False,
         )
 
         agent_os = AgentOS(
             name="Expense Tracker",
-            workflows=[enriched_workflow],
+            agents=[enriched_agent],
             interfaces=[telegram_interface],
             base_app=base_app,
         )
@@ -123,7 +137,10 @@ if enriched_workflow and settings and settings.telegram_token:
         logger.error(f"STARTUP: Failed to initialize AgentOS: {e}", exc_info=True)
         logger.warning("STARTUP: Falling back to base FastAPI app (no Telegram interface).")
 else:
-    logger.warning(f"STARTUP: Health-check-only mode. enriched_workflow={enriched_workflow is not None}, settings={settings is not None}, telegram_token={bool(settings and settings.telegram_token)}")
+    logger.warning(
+        f"STARTUP: Health-check-only mode. enriched_agent={enriched_agent is not None}, "
+        f"settings={settings is not None}, telegram_token={bool(settings and settings.telegram_token)}"
+    )
 
 
 if __name__ == "__main__":
