@@ -205,19 +205,23 @@ def _list_events_sync(user_id: int, days_ahead: int) -> tuple[list[dict], str | 
     if not client:
         return [], "Calendar not configured for this user. Set the iCloud credentials environment variables."
     try:
-        calendars = _get_all_calendars(client)
+        # Only the user's writable calendar. Iterating every calendar in the
+        # account (Holidays, shared partner calendars, subscriptions, ...)
+        # incurs per-calendar HTTP/3 negotiation overhead via niquests and
+        # blew up list_events to ~3 minutes. The writable calendar is also
+        # cached, so subsequent calls skip principal + calendar discovery.
+        cal = _get_write_calendar(client, user_id)
         now = datetime.now(_SGT)
         end = now + timedelta(days=days_ahead)
 
         all_events = []
-        for cal in calendars:
-            try:
-                events = cal.search(start=now, end=end, event=True, expand=True)
-                for e in events:
-                    _ensure_loaded(e)
-                    all_events.append(_extract_event_data(e, calendar_name=cal.name))
-            except Exception as cal_err:
-                logger.warning(f"Failed to read calendar '{cal.name}': {cal_err}")
+        try:
+            events = cal.search(start=now, end=end, event=True, expand=True)
+            for e in events:
+                _ensure_loaded(e)
+                all_events.append(_extract_event_data(e, calendar_name=cal.name))
+        except Exception as cal_err:
+            logger.warning(f"Failed to read calendar '{cal.name}': {cal_err}")
 
         all_events.sort(key=lambda x: x.get('start') if isinstance(x.get('start'), datetime) else datetime.max.replace(tzinfo=_SGT))
         return all_events, None
@@ -226,10 +230,11 @@ def _list_events_sync(user_id: int, days_ahead: int) -> tuple[list[dict], str | 
         return [], f"Failed to fetch calendar: {e}"
 
 
-def _find_event_across_calendars(client: caldav.DAVClient, match_text: str,
-                                  days_back: int = 7, days_forward: int = 30):
-    """Search all calendars for the best fuzzy match."""
-    calendars = _get_all_calendars(client)
+def _find_event_for_user(user_id: int, client: caldav.DAVClient, match_text: str,
+                          days_back: int = 7, days_forward: int = 30):
+    """Fuzzy-match an event in the user's writable calendar only.
+    (Modify/delete on shared calendars typically isn't permitted anyway.)"""
+    cal = _get_write_calendar(client, user_id)
     now = datetime.now(_SGT)
     start = now - timedelta(days=days_back)
     end = now + timedelta(days=days_forward)
@@ -239,38 +244,35 @@ def _find_event_across_calendars(client: caldav.DAVClient, match_text: str,
     best_data = None
     match_lower = match_text.lower()
 
-    for cal in calendars:
-        try:
-            events = cal.search(start=start, end=end, event=True, expand=True)
-            for event in events:
-                _ensure_loaded(event)
-                data = _extract_event_data(event, calendar_name=cal.name)
-                summary = (data.get('summary') or '').lower()
-                ratio = SequenceMatcher(None, match_lower, summary).ratio()
-                if match_lower in summary:
-                    ratio = max(ratio, 0.85)
-                if ratio > best_ratio:
-                    best_ratio = ratio
-                    best_event = event
-                    best_data = data
-        except Exception as cal_err:
-            logger.warning(f"Failed to search calendar '{cal.name}': {cal_err}")
+    try:
+        events = cal.search(start=start, end=end, event=True, expand=True)
+        for event in events:
+            _ensure_loaded(event)
+            data = _extract_event_data(event, calendar_name=cal.name)
+            summary = (data.get('summary') or '').lower()
+            ratio = SequenceMatcher(None, match_lower, summary).ratio()
+            if match_lower in summary:
+                ratio = max(ratio, 0.85)
+            if ratio > best_ratio:
+                best_ratio = ratio
+                best_event = event
+                best_data = data
+    except Exception as cal_err:
+        logger.warning(f"Failed to search calendar '{cal.name}': {cal_err}")
 
     if best_ratio < 0.4:
         return None, None
     return best_event, best_data
 
 
-def _get_event_by_uid_across_calendars(client: caldav.DAVClient, uid: str):
-    """Search all calendars for an event by UID."""
-    calendars = _get_all_calendars(client)
-    for cal in calendars:
-        try:
-            event = cal.event_by_uid(uid)
-            return event, _extract_event_data(event, calendar_name=cal.name)
-        except Exception:
-            continue
-    return None, None
+def _get_event_by_uid_for_user(user_id: int, client: caldav.DAVClient, uid: str):
+    """Look up an event by UID in the user's writable calendar only."""
+    cal = _get_write_calendar(client, user_id)
+    try:
+        event = cal.event_by_uid(uid)
+        return event, _extract_event_data(event, calendar_name=cal.name)
+    except Exception:
+        return None, None
 
 
 def _resolve_event_sync(user_id: int, match_reference: str | None, index: int | None):
@@ -281,7 +283,7 @@ def _resolve_event_sync(user_id: int, match_reference: str | None, index: int | 
 
     try:
         if match_reference:
-            event, data = _find_event_across_calendars(client, match_reference)
+            event, data = _find_event_for_user(user_id, client, match_reference)
             if event:
                 return event, data, None
 
@@ -289,7 +291,7 @@ def _resolve_event_sync(user_id: int, match_reference: str | None, index: int | 
             entries = _last_listed[user_id]
             if 1 <= index <= len(entries):
                 _cal_url, uid = entries[index - 1]
-                event, data = _get_event_by_uid_across_calendars(client, uid)
+                event, data = _get_event_by_uid_for_user(user_id, client, uid)
                 if event:
                     return event, data, None
 
