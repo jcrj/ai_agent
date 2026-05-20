@@ -8,4 +8,5 @@ pydantic-settings>=2.2.0
 google-cloud-firestore>=2.15.0
 httpx
 caldav>=1.4.0
+vobject
 urllib3<2
