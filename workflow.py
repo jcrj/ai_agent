@@ -1,5 +1,6 @@
 import re
 import time
+import asyncio
 import logging
 import httpx
 from datetime import datetime, timezone, timedelta
@@ -467,6 +468,72 @@ async def list_recent_expenses(
         _log_timing("list_expenses", t0)
 
 
+# ─── News summarizer ──────────────────────────────────────────────────────────
+# MCP session populated by main.py at FastAPI startup (lifespan). If startup
+# fails or the package is missing, _mcp_session stays None and summarize_news
+# returns a graceful unavailable string.
+
+_mcp_session = None  # type: ignore[assignment]
+
+_NEWS_TOPIC_LABEL = {
+    "World": "🌍 Geopolitics",
+    "Business": "💰 Finance",
+    "Technology": "💻 Tech",
+}
+
+
+def _extract_news_text(tool_result) -> list[str]:
+    """Pull plain-text snippets out of an MCP CallToolResult."""
+    items: list[str] = []
+    for content in getattr(tool_result, "content", []) or []:
+        text = getattr(content, "text", None)
+        if text:
+            items.append(text.strip())
+    return items
+
+
+@tool(stop_after_tool_call=True, show_result=True)
+async def summarize_news(topics: list[str] | None = None, run_context=None) -> str:
+    """Fetch a brief news roundup across geopolitics, finance, and tech via
+    Google News. Call this when the user asks for "the news", "today's news",
+    a "news brief", or similar broad asks. For follow-ups about a specific
+    story, just chat conversationally.
+
+    Args:
+        topics: Optional list of Google News topic categories. Defaults to
+            ['World', 'Business', 'Technology'] which map to geopolitics,
+            finance, and tech respectively.
+    """
+    t0 = time.monotonic()
+    try:
+        if _mcp_session is None:
+            return "❌ News service unavailable right now. Try again later."
+
+        topics = topics or ["World", "Business", "Technology"]
+
+        results = await asyncio.gather(
+            *[_mcp_session.call_tool("get_news_by_topic", {"topic": t}) for t in topics],
+            return_exceptions=True,
+        )
+
+        sections: list[str] = []
+        for topic, result in zip(topics, results):
+            heading = _NEWS_TOPIC_LABEL.get(topic, topic)
+            if isinstance(result, Exception):
+                logger.warning(f"summarize_news: '{topic}' fetch failed: {result}")
+                sections.append(f"{heading}\n  (failed to fetch)")
+                continue
+            items = _extract_news_text(result)
+            body = "\n".join(items[:5]) if items else "  (no headlines)"
+            sections.append(f"{heading}\n{body}")
+
+        output = "📰 Daily News\n\n" + "\n\n".join(sections)
+        # Telegram caps at 4096; leave headroom for any framing.
+        return output[:4000]
+    finally:
+        _log_timing("summarize_news", t0)
+
+
 # ─── Tools registry ───────────────────────────────────────────────────────────
 # Exported so main.py can wire them into the EnrichedAgent without reaching
 # into agno's Agent internals.
@@ -477,4 +544,5 @@ TOOLS = [
     delete_expense,
     get_summary,
     list_recent_expenses,
+    summarize_news,
 ]
