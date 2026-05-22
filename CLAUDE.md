@@ -17,7 +17,7 @@ docker build -t expense-tracker . && docker run -p 8080:8080 --env-file .env exp
 
 There is no test suite, linter, or formatter configured — don't pretend there is.
 
-Required env vars (loaded by `Settings` in `config.py` via `.env` or container env): `TELEGRAM_TOKEN`, `PARTNER_1_ID`/`PARTNER_2_ID` (int Telegram IDs), `PARTNER_1_NAME`/`PARTNER_2_NAME`, plus `DEEPSEEK_API_KEY` or `GOOGLE_API_KEY` depending on `MODEL_PROVIDER` (`gemini` default, or `deepseek`). Optional: `GCP_PROJECT_ID`, `MODEL_ID`.
+Required env vars (loaded by `Settings` in `config.py` via `.env` or container env): `TELEGRAM_TOKEN`, `PARTNER_1_ID`/`PARTNER_2_ID` (int Telegram IDs), `PARTNER_1_NAME`/`PARTNER_2_NAME`, plus `DEEPSEEK_API_KEY` or `GOOGLE_API_KEY` depending on `MODEL_PROVIDER` (`gemini` default, or `deepseek`). Optional: `GCP_PROJECT_ID`, `MODEL_ID`, `CRON_SECRET` (required if you wire up the daily news cron — see "Daily news" below).
 
 If `Settings()` fails to construct, `settings` is set to `None` and the app degrades to a health-check-only FastAPI app — this is intentional so Cloud Run cold starts don't crash while env vars are propagating. Check `if settings:` / `if model:` guards before touching them.
 
@@ -29,7 +29,7 @@ Telegram → Cloud Run → FastAPI (`main.app`) → `TelegramAuthMiddleware` →
 
 ### Key design choice: tool-using agent, no structured-output classifier
 
-A single `EnrichedAgent` in `main.py` holds 5 tools defined in `workflow.py` with `@tool(stop_after_tool_call=True)`: `add_expense`, `modify_expense`, `delete_expense`, `get_summary`, `list_recent_expenses`. The model picks at most one tool per turn (`tool_call_limit=1`); if no tool fits, it just answers as chat. `stop_after_tool_call=True` means the tool's return string is the final reply — agno does *not* re-prompt the model to "naturalize" it, so action turns are one LLM round-trip.
+A single `EnrichedAgent` in `main.py` holds 6 tools defined in `workflow.py` with `@tool(stop_after_tool_call=True)`: `add_expense`, `modify_expense`, `delete_expense`, `get_summary`, `list_recent_expenses`, `summarize_news`. The model picks at most one tool per turn (`tool_call_limit=1`); if no tool fits, it just answers as chat. `stop_after_tool_call=True` means the tool's return string is the final reply — agno does *not* re-prompt the model to "naturalize" it, so action turns are one LLM round-trip.
 
 When adding a new action: write a Python `@tool` function in `workflow.py`, append it to `TOOLS`. No router, no schema, no string-match dispatch — the LLM picks by tool name/docstring.
 
@@ -58,6 +58,17 @@ Two Python guardrails exist *because* the LLM gets these wrong:
 ### Model swap
 
 `workflow.py` lazily imports `agno.models.deepseek.DeepSeek` or `agno.models.google.Gemini` based on `settings.model_provider`. Only the active provider's SDK actually needs to be importable; if no key is set for the configured provider, `model` stays `None` and `enriched_agent` is never built — the app boots in health-check-only mode.
+
+### Daily news (MCP)
+
+A second concern is bolted onto the same FastAPI app: a daily news brief covering geopolitics, finance, and tech. Two access paths:
+
+1. **On-demand**: the `summarize_news` `@tool` in `workflow.py` is registered alongside the expense tools. The LLM calls it when the user asks for "today's news" etc.
+2. **Scheduled push**: `POST /cron/daily-news` (on `base_app` in `main.py`) is meant to be pinged by Cloud Scheduler at 08:00 SGT. It validates the `X-Cron-Secret` header against `settings.cron_secret`, runs the agent with a synthetic "news brief" prompt, and DMs **only Jovan** (resolved via `settings.get_id_for_name("Jovan")`) via the Telegram Bot API. Ning Ning does not receive the push.
+
+The news source is the `google-news-trends-mcp` server (pip-installed from PyPI / GitHub). It runs as a **stdio subprocess** spawned by FastAPI's `lifespan` context in `main.py` — the MCP `ClientSession` is held open for the lifetime of the container, with the live session stored on `workflow._mcp_session`. If the subprocess fails to start, `_mcp_session` stays `None` and `summarize_news` returns a graceful "unavailable" string; expense tools are unaffected.
+
+Required env vars for the scheduled push: `CRON_SECRET` (a shared secret you also pass to Cloud Scheduler via `--headers="X-Cron-Secret=..."`). Without it, the `/cron/daily-news` endpoint returns 503.
 
 ## Conventions when editing
 

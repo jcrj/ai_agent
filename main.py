@@ -12,15 +12,18 @@ if not hasattr(_u3_fields, "format_header_param"):
 
 import logging
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone, timedelta
 
-from fastapi import FastAPI
+import httpx
+from fastapi import FastAPI, Header, Request
 from starlette.responses import JSONResponse
 
 from agno.agent import Agent
 
 from config import settings, SYSTEM_PROMPT
 from middleware import TelegramAuthMiddleware
+import workflow as _wf
 from workflow import TOOLS, model
 
 logging.basicConfig(level=logging.INFO)
@@ -96,9 +99,47 @@ logger.info(
     f"agent={'OK' if enriched_agent else 'MISSING'}, telegram_token={'OK' if settings and settings.telegram_token else 'MISSING'}"
 )
 
+
+# ─── FastAPI lifespan: start/stop the Google News MCP subprocess ──────────────
+# Spawn the google-news-trends-mcp subprocess once at app startup, hold the
+# MCP ClientSession open via nested async context managers, and expose it to
+# workflow.summarize_news via the module-level _mcp_session. If anything in
+# this chain fails (package missing, subprocess crashes), log loudly and yield
+# anyway — the bot still works for expenses, news just returns "unavailable".
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    try:
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+    except Exception as e:
+        logger.error(f"STARTUP: MCP SDK not importable, news disabled: {e}")
+        yield
+        return
+
+    server_params = StdioServerParameters(
+        command="python",
+        args=["-m", "google_news_trends_mcp"],
+    )
+    try:
+        async with stdio_client(server_params) as (read_stream, write_stream):
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.initialize()
+                _wf._mcp_session = session
+                logger.info("STARTUP: MCP news subprocess connected (google-news-trends-mcp).")
+                try:
+                    yield
+                finally:
+                    _wf._mcp_session = None
+                    logger.info("SHUTDOWN: MCP news subprocess closing.")
+    except Exception as e:
+        logger.error(f"STARTUP: MCP startup failed, news disabled: {e}", exc_info=True)
+        yield
+
+
 # ─── Base FastAPI app (health check + auth middleware) ────────────────────────
 
-base_app = FastAPI()
+base_app = FastAPI(lifespan=lifespan)
 base_app.add_middleware(TelegramAuthMiddleware)
 
 
@@ -107,6 +148,52 @@ async def health_check():
     if not settings:
         return JSONResponse({"status": "error", "message": "Environment configuration missing"})
     return JSONResponse({"status": "ok", "message": "Bot is running and ready to receive webhooks."})
+
+
+# ─── Daily news cron endpoint ─────────────────────────────────────────────────
+# Cloud Scheduler hits this at 08:00 SGT (00:00 UTC) with a shared-secret
+# header. Renders a news brief via the agent and DMs Jovan via the Telegram
+# Bot API directly (not via the webhook interface — this is initiated by us).
+
+@base_app.post("/cron/daily-news")
+async def cron_daily_news(x_cron_secret: str | None = Header(default=None)):
+    if not settings or not settings.cron_secret:
+        return JSONResponse({"error": "CRON_SECRET not configured"}, status_code=503)
+    if x_cron_secret != settings.cron_secret:
+        logger.warning("cron_daily_news: invalid or missing X-Cron-Secret header")
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+
+    jovan_id = settings.get_id_for_name("Jovan")
+    if not jovan_id:
+        logger.error("cron_daily_news: no partner named 'Jovan' in settings — check PARTNER_n_NAME env vars")
+        return JSONResponse({"error": "recipient not found"}, status_code=500)
+
+    if not enriched_agent:
+        return JSONResponse({"error": "agent not initialized"}, status_code=503)
+
+    prompt = "Give me today's news brief covering geopolitics, finance, and tech."
+    try:
+        response = await enriched_agent.arun(prompt, user_id=jovan_id)
+    except Exception as e:
+        logger.error(f"cron_daily_news: agent run failed: {e}", exc_info=True)
+        return JSONResponse({"error": "agent failed"}, status_code=500)
+
+    text = getattr(response, "content", None) or str(response)
+    text = text[:4000]  # Telegram cap is 4096; leave headroom
+
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            r = await client.post(
+                f"https://api.telegram.org/bot{settings.telegram_token}/sendMessage",
+                json={"chat_id": jovan_id, "text": text},
+            )
+            r.raise_for_status()
+    except Exception as e:
+        logger.error(f"cron_daily_news: Telegram send failed: {e}", exc_info=True)
+        return JSONResponse({"error": "telegram send failed"}, status_code=502)
+
+    logger.info(f"cron_daily_news: sent {len(text)} chars to Jovan ({jovan_id})")
+    return JSONResponse({"status": "sent", "chars": len(text)})
 
 
 # ─── AgentOS + Telegram Interface ────────────────────────────────────────────

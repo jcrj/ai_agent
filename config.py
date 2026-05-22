@@ -41,12 +41,21 @@ class Settings(BaseSettings):
     port: int = 8080
     model_provider: str = "gemini"  # "deepseek" or "gemini"
     model_id: str = "gemini-3.1-flash-lite"
+    cron_secret: str | None = None
 
     def get_name_for_id(self, user_id: int) -> str | None:
         if user_id == self.partner_1_id:
             return self.partner_1_name
         if user_id == self.partner_2_id:
             return self.partner_2_name
+        return None
+
+    def get_id_for_name(self, name: str) -> int | None:
+        name_lower = name.strip().lower()
+        if self.partner_1_name.strip().lower() == name_lower:
+            return self.partner_1_id
+        if self.partner_2_name.strip().lower() == name_lower:
+            return self.partner_2_id
         return None
 
     class Config:
