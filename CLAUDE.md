@@ -29,7 +29,7 @@ Telegram → Cloud Run → FastAPI (`main.app`) → `TelegramAuthMiddleware` →
 
 ### Key design choice: tool-using agent, no structured-output classifier
 
-A single `EnrichedAgent` in `main.py` holds 6 tools defined in `workflow.py` with `@tool(stop_after_tool_call=True)`: `add_expense`, `modify_expense`, `delete_expense`, `get_summary`, `list_recent_expenses`, `summarize_news`. The model picks at most one tool per turn (`tool_call_limit=1`); if no tool fits, it just answers as chat. `stop_after_tool_call=True` means the tool's return string is the final reply — agno does *not* re-prompt the model to "naturalize" it, so action turns are one LLM round-trip.
+A single `EnrichedAgent` in `main.py` holds 6 tools defined in `workflow.py` with `@tool(stop_after_tool_call=True, show_result=True)`: `add_expense`, `modify_expense`, `delete_expense`, `get_summary`, `list_recent_expenses`, `summarize_news`. The model picks at most one tool per turn (`tool_call_limit=1`); if no tool fits, it just answers as chat. `stop_after_tool_call=True` means the tool's return string is the final reply — agno does *not* re-prompt the model to "naturalize" it, so action turns are one LLM round-trip.
 
 When adding a new action: write a Python `@tool` function in `workflow.py`, append it to `TOOLS`. No router, no schema, no string-match dispatch — the LLM picks by tool name/docstring.
 
@@ -44,7 +44,7 @@ When adding a new action: write a Python `@tool` function in `workflow.py`, appe
 ### LLM is not trusted for math or dates
 
 Two Python guardrails exist *because* the LLM gets these wrong:
-- **FX conversion** (`workflow._get_sgd_rate`): if `currency != "SGD"`, the tool fetches rates from `open.er-api.com` (24h cache, stale-cache fallback) and divides the amount itself.
+- **FX conversion** (`workflow._get_sgd_rate`): if `currency != "SGD"`, the tool fetches rates from `open.er-api.com` (24h cache, stale-cache fallback) and divides the amount itself. A converted (non-SGD) expense is also tagged with `parent_category = config.PARENT_CATEGORIES[0]` (`"Travel/Vacation"`) so foreign-currency spend is grouped separately.
 - **Date resolution** (`workflow._resolve_date_arg` + `_resolve_relative_date`): tools accept `date` as either YYYY-MM-DD or a relative phrase ("yesterday", "last saturday"). Python parses both; if both fail, defaults to today.
 
 ### Storage
@@ -77,3 +77,9 @@ Required env vars for the scheduled push: `CRON_SECRET` (a shared secret you als
 - Tool return strings are plain text with leading emoji status (`✅`, `❌`, `🗑️`, etc.) — they go straight to Telegram, so keep them short and don't include Markdown that the Telegram interface won't render.
 - Never echo Telegram IDs in user-facing strings (enforced by prompt, but watch error messages too).
 - Tools must declare a `run_context=None` parameter to receive the trusted session state; use `_resolve_target(target_user_id, run_context)` to get the real `(telegram_id, user_name)` rather than trusting LLM-supplied IDs.
+
+## Vestigial code (don't be misled)
+
+These are leftovers from the old structured-output router that was replaced by native tool calling (commit `30fa19a`). They are not wired into the current flow:
+- `models.py` — now just an explanatory comment; tool argument schemas live as type hints on the `@tool` functions in `workflow.py`.
+- `config.ACTIONS` — defined but unused; the LLM dispatches by tool name/docstring, not this list.
