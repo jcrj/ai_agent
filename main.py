@@ -1,4 +1,22 @@
 import os
+import socket as _socket
+
+# Force IPv4 for outbound connections. On some hosts the IPv6 route to external
+# APIs (Telegram, the model endpoint) is blackholed, so a client that prefers
+# IPv6 hangs until TCP timeout (tens of seconds) before falling back to IPv4 —
+# adding that delay to every request. Filtering getaddrinfo to A records
+# sidesteps the hang. Python equivalent of Node's --dns-result-order=ipv4first.
+# Does not affect grpc (Firestore), which uses its own resolver.
+_orig_getaddrinfo = _socket.getaddrinfo
+
+
+def _ipv4_only_getaddrinfo(host, port, family=0, *args, **kwargs):
+    results = _orig_getaddrinfo(host, port, family, *args, **kwargs)
+    ipv4 = [r for r in results if r[0] == _socket.AF_INET]
+    return ipv4 or results  # keep original if a host is genuinely IPv6-only
+
+
+_socket.getaddrinfo = _ipv4_only_getaddrinfo
 
 # Suppress agno's outbound telemetry POSTs (one per run) before any agno import.
 os.environ.setdefault("AGNO_TELEMETRY", "false")
