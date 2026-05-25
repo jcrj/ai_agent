@@ -541,30 +541,30 @@ async def summarize_news(topics: list[str] | None = None, run_context=None) -> s
 
         topics = topics or ["World", "Business", "Technology"]
 
-        # summarize=False + full_data=False keeps this to RSS metadata only.
-        # The defaults (summarize=True, max_results=10) download and NLP-
-        # summarize up to 10 full articles per topic — ~30 article fetches
-        # total — which blows past Telegram's ~60s webhook timeout.
-        results = await asyncio.gather(
-            *[
-                _mcp_session.call_tool(
-                    "get_news_by_topic",
-                    {"topic": t, "max_results": 5, "period": 2, "summarize": False, "full_data": False},
-                )
-                for t in topics
-            ],
-            return_exceptions=True,
-        )
-
+        # Call topics SEQUENTIALLY. An MCP ClientSession is a single stdio
+        # pipe; firing concurrent call_tool() requests over it (via gather)
+        # confuses the message framing and stalls the whole turn.
+        # summarize=False + full_data=False keeps each call to RSS metadata
+        # only (no per-article download/NLP), so sequential is still fast.
         sections: list[str] = []
-        for topic, result in zip(topics, results):
+        for topic in topics:
             heading = _NEWS_TOPIC_LABEL.get(topic, topic)
-            if isinstance(result, Exception):
-                logger.warning(f"summarize_news: '{topic}' fetch failed: {result}")
-                sections.append(f"{heading}\n  (failed to fetch)")
-                continue
-            titles = _extract_news_titles(result)
-            body = "\n".join(f"• {t}" for t in titles[:5]) if titles else "  (no headlines)"
+            try:
+                result = await asyncio.wait_for(
+                    _mcp_session.call_tool(
+                        "get_news_by_topic",
+                        {"topic": topic, "max_results": 5, "period": 2, "summarize": False, "full_data": False},
+                    ),
+                    timeout=15,
+                )
+                titles = _extract_news_titles(result)
+                body = "\n".join(f"• {t}" for t in titles[:5]) if titles else "  (no headlines)"
+            except asyncio.TimeoutError:
+                logger.warning(f"summarize_news: '{topic}' timed out after 15s")
+                body = "  (timed out)"
+            except Exception as e:
+                logger.warning(f"summarize_news: '{topic}' fetch failed: {e}")
+                body = "  (failed to fetch)"
             sections.append(f"{heading}\n{body}")
 
         output = "📰 Daily News\n\n" + "\n\n".join(sections)
