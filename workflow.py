@@ -1,5 +1,6 @@
 import re
 import time
+import json
 import asyncio
 import logging
 import httpx
@@ -482,14 +483,43 @@ _NEWS_TOPIC_LABEL = {
 }
 
 
-def _extract_news_text(tool_result) -> list[str]:
-    """Pull plain-text snippets out of an MCP CallToolResult."""
-    items: list[str] = []
-    for content in getattr(tool_result, "content", []) or []:
-        text = getattr(content, "text", None)
-        if text:
-            items.append(text.strip())
-    return items
+def _extract_news_titles(tool_result) -> list[str]:
+    """Pull article titles out of an MCP CallToolResult that returns a
+    list[ArticleOut]. Handles both structuredContent and JSON-in-text."""
+    articles = None
+
+    structured = getattr(tool_result, "structuredContent", None)
+    if isinstance(structured, dict):
+        articles = structured.get("result") or structured.get("articles")
+    elif isinstance(structured, list):
+        articles = structured
+
+    if articles is None:
+        for content in getattr(tool_result, "content", []) or []:
+            text = getattr(content, "text", None)
+            if not text:
+                continue
+            try:
+                parsed = json.loads(text)
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if isinstance(parsed, list):
+                articles = parsed
+                break
+            if isinstance(parsed, dict):
+                articles = parsed.get("result") or parsed.get("articles")
+                if articles:
+                    break
+
+    titles: list[str] = []
+    for a in articles or []:
+        if isinstance(a, dict):
+            title = a.get("title")
+            if title:
+                titles.append(str(title).strip())
+        elif isinstance(a, str):
+            titles.append(a.strip())
+    return titles
 
 
 @tool(stop_after_tool_call=True, show_result=True)
@@ -511,8 +541,18 @@ async def summarize_news(topics: list[str] | None = None, run_context=None) -> s
 
         topics = topics or ["World", "Business", "Technology"]
 
+        # summarize=False + full_data=False keeps this to RSS metadata only.
+        # The defaults (summarize=True, max_results=10) download and NLP-
+        # summarize up to 10 full articles per topic — ~30 article fetches
+        # total — which blows past Telegram's ~60s webhook timeout.
         results = await asyncio.gather(
-            *[_mcp_session.call_tool("get_news_by_topic", {"topic": t}) for t in topics],
+            *[
+                _mcp_session.call_tool(
+                    "get_news_by_topic",
+                    {"topic": t, "max_results": 5, "period": 2, "summarize": False, "full_data": False},
+                )
+                for t in topics
+            ],
             return_exceptions=True,
         )
 
@@ -523,8 +563,8 @@ async def summarize_news(topics: list[str] | None = None, run_context=None) -> s
                 logger.warning(f"summarize_news: '{topic}' fetch failed: {result}")
                 sections.append(f"{heading}\n  (failed to fetch)")
                 continue
-            items = _extract_news_text(result)
-            body = "\n".join(items[:5]) if items else "  (no headlines)"
+            titles = _extract_news_titles(result)
+            body = "\n".join(f"• {t}" for t in titles[:5]) if titles else "  (no headlines)"
             sections.append(f"{heading}\n{body}")
 
         output = "📰 Daily News\n\n" + "\n\n".join(sections)
