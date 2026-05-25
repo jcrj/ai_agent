@@ -1,7 +1,5 @@
 import re
 import time
-import json
-import asyncio
 import logging
 import httpx
 from datetime import datetime, timezone, timedelta
@@ -469,111 +467,6 @@ async def list_recent_expenses(
         _log_timing("list_expenses", t0)
 
 
-# ─── News summarizer ──────────────────────────────────────────────────────────
-# MCP session populated by main.py at FastAPI startup (lifespan). If startup
-# fails or the package is missing, _mcp_session stays None and summarize_news
-# returns a graceful unavailable string.
-
-_mcp_session = None  # type: ignore[assignment]
-
-_NEWS_TOPIC_LABEL = {
-    "World": "🌍 Geopolitics",
-    "Business": "💰 Finance",
-    "Technology": "💻 Tech",
-}
-
-
-def _extract_news_titles(tool_result) -> list[str]:
-    """Pull article titles out of an MCP CallToolResult that returns a
-    list[ArticleOut]. Handles both structuredContent and JSON-in-text."""
-    articles = None
-
-    structured = getattr(tool_result, "structuredContent", None)
-    if isinstance(structured, dict):
-        articles = structured.get("result") or structured.get("articles")
-    elif isinstance(structured, list):
-        articles = structured
-
-    if articles is None:
-        for content in getattr(tool_result, "content", []) or []:
-            text = getattr(content, "text", None)
-            if not text:
-                continue
-            try:
-                parsed = json.loads(text)
-            except (json.JSONDecodeError, TypeError):
-                continue
-            if isinstance(parsed, list):
-                articles = parsed
-                break
-            if isinstance(parsed, dict):
-                articles = parsed.get("result") or parsed.get("articles")
-                if articles:
-                    break
-
-    titles: list[str] = []
-    for a in articles or []:
-        if isinstance(a, dict):
-            title = a.get("title")
-            if title:
-                titles.append(str(title).strip())
-        elif isinstance(a, str):
-            titles.append(a.strip())
-    return titles
-
-
-@tool(stop_after_tool_call=True, show_result=True)
-async def summarize_news(topics: list[str] | None = None, run_context=None) -> str:
-    """Fetch a brief news roundup across geopolitics, finance, and tech via
-    Google News. Call this when the user asks for "the news", "today's news",
-    a "news brief", or similar broad asks. For follow-ups about a specific
-    story, just chat conversationally.
-
-    Args:
-        topics: Optional list of Google News topic categories. Defaults to
-            ['World', 'Business', 'Technology'] which map to geopolitics,
-            finance, and tech respectively.
-    """
-    t0 = time.monotonic()
-    try:
-        if _mcp_session is None:
-            return "❌ News service unavailable right now. Try again later."
-
-        topics = topics or ["World", "Business", "Technology"]
-
-        # Call topics SEQUENTIALLY. An MCP ClientSession is a single stdio
-        # pipe; firing concurrent call_tool() requests over it (via gather)
-        # confuses the message framing and stalls the whole turn.
-        # summarize=False + full_data=False keeps each call to RSS metadata
-        # only (no per-article download/NLP), so sequential is still fast.
-        sections: list[str] = []
-        for topic in topics:
-            heading = _NEWS_TOPIC_LABEL.get(topic, topic)
-            try:
-                result = await asyncio.wait_for(
-                    _mcp_session.call_tool(
-                        "get_news_by_topic",
-                        {"topic": topic, "max_results": 5, "period": 2, "summarize": False, "full_data": False},
-                    ),
-                    timeout=15,
-                )
-                titles = _extract_news_titles(result)
-                body = "\n".join(f"• {t}" for t in titles[:5]) if titles else "  (no headlines)"
-            except asyncio.TimeoutError:
-                logger.warning(f"summarize_news: '{topic}' timed out after 15s")
-                body = "  (timed out)"
-            except Exception as e:
-                logger.warning(f"summarize_news: '{topic}' fetch failed: {e}")
-                body = "  (failed to fetch)"
-            sections.append(f"{heading}\n{body}")
-
-        output = "📰 Daily News\n\n" + "\n\n".join(sections)
-        # Telegram caps at 4096; leave headroom for any framing.
-        return output[:4000]
-    finally:
-        _log_timing("summarize_news", t0)
-
-
 # ─── Tools registry ───────────────────────────────────────────────────────────
 # Exported so main.py can wire them into the EnrichedAgent without reaching
 # into agno's Agent internals.
@@ -584,5 +477,4 @@ TOOLS = [
     delete_expense,
     get_summary,
     list_recent_expenses,
-    summarize_news,
 ]

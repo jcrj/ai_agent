@@ -8,5 +8,3 @@ pydantic-settings>=2.2.0
 google-cloud-firestore>=2.15.0
 httpx
 urllib3<2
-mcp>=1.0.0
-google-news-trends-mcp
