@@ -41,6 +41,9 @@ class Settings(BaseSettings):
     port: int = 8080
     model_provider: str = "gemini"  # "deepseek" or "gemini"
     model_id: str = "gemini-3.1-flash-lite"
+    # Gemini 3.x reasoning level: "low" keeps simple tool-pick turns fast.
+    # Leave empty to omit (required for 2.5-series models, which reject this arg).
+    gemini_thinking_level: str = "low"
 
     def get_name_for_id(self, user_id: int) -> str | None:
         if user_id == self.partner_1_id:

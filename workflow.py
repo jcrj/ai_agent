@@ -34,7 +34,12 @@ if settings:
         model = DeepSeek(id=settings.model_id, api_key=settings.deepseek_api_key)
     elif provider == "gemini" and settings.google_api_key:
         from agno.models.google import Gemini
-        model = Gemini(id=settings.model_id, api_key=settings.google_api_key)
+        gemini_kwargs = {}
+        # Without this the API picks its own (higher) reasoning budget, which can
+        # add tens of seconds to a trivial tool-selection turn. 3.x-only param.
+        if settings.gemini_thinking_level:
+            gemini_kwargs["thinking_level"] = settings.gemini_thinking_level
+        model = Gemini(id=settings.model_id, api_key=settings.google_api_key, **gemini_kwargs)
     else:
         logger.error(f"No API key found for model_provider='{provider}'. Set DEEPSEEK_API_KEY or GOOGLE_API_KEY.")
     logger.info(f"STARTUP: model_provider='{provider}', model={'OK' if model else 'MISSING'}")
