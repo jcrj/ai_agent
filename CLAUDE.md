@@ -16,6 +16,8 @@ docker build -t expense-tracker . && docker run -p 8080:8080 --env-file .env exp
 ```
 
 There is no test suite, linter, or formatter configured — don't pretend there is.
+Run `python -m compileall -q .` and verify changed behavior with isolated examples.
+Mock Firestore, Telegram and model calls. For ownership changes, check requester defaults, explicitly named partners and unnamed partners. Report any behavior left unverified.
 
 Required env vars (loaded by `Settings` in `config.py` via `.env` or container env): `TELEGRAM_TOKEN`, `PARTNER_1_ID`/`PARTNER_2_ID` (int Telegram IDs), `PARTNER_1_NAME`/`PARTNER_2_NAME`, plus `DEEPSEEK_API_KEY` or `GOOGLE_API_KEY` depending on `MODEL_PROVIDER` (`gemini` default, or `deepseek`). Optional: `GCP_PROJECT_ID`, `MODEL_ID`.
 
